@@ -126,8 +126,8 @@ typedef struct {
     volatile uint32_t rtos_drops;
     volatile uint32_t linux_drops;
     volatile uint32_t linux_ticks;
-    volatile uint32_t entropy_seq;  /* Incremented by Linux after populating entropy[32] */
-    uint8_t           entropy[32];  /* Hardware /dev/urandom seed from CPU3 Linux */
+    volatile uint32_t entropy_seq;  /* Odd/even seqlock incremented by Linux around entropy[32] writes */
+    volatile uint8_t  entropy[32];  /* Hardware /dev/urandom seed from CPU3 Linux */
 
     /* Plan A: Fixed-Slot Zero-Copy Packet Pool state (still well inside 4 KiB header) */
     volatile uint32_t zc_tx_pkts;

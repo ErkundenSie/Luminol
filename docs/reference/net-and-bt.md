@@ -188,15 +188,15 @@ if (s_api->net_is_enabled()) {
 
 一次性刷入 `out/S5___V29_DEVKIT_NET.bin` 与拷贝 `S5_DK.BIN` / `A:\MODS\LIST.TXT` 的通用流程见 [install-and-rescue.md](../user/install-and-rescue.md) 与 [plugins.md](../user/plugins.md)。启用 Core 内置无线调试服务（`s5_ssh_core.c`）时：
 
-1. **自定义口令（强烈建议）**：在 SD 卡根目录创建 `A:\SSH.CFG`（支持 `#` 注释）：
+1. **配对密钥与自定义口令**：默认使用机内硬件配对密钥（**Luminol → 网络 → 安全** 查看 6 位字符；连续输错触发 3→2s / 5→15s / 8→300s 跨通道防爆破锁定）。如需覆盖调试服务口令，可在 SD 卡根目录创建 `A:\SSH.CFG`（支持 `#` 注释）：
    ```ini
-   # 自定义调试服务口令（默认 lumixs5；仅限独立 AP / 受信局域网使用）
+   # 覆盖调试服务口令（仅限独立 AP / 受信局域网使用）
    pass=your_strong_pass
    ```
 2. **机内开启并连接**：进入 Luminol 控制中心 → **「网络 → 无线调试」** → 开启 **「调试服务(明文)」**（自动按需唤醒 `s5_net`）→ 待显示 `IP:2222` 后用 PC 端 CLI 连接（停用后整机立即恢复严格零开销）：
    ```bash
-   python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 exec "status"
-   python3 tools/s5_ssh_dev.py --host <相机IP> --password lumixs5 pull "A:\S5_DK.LOG" S5_DK.LOG
+   python3 tools/s5_ssh_dev.py --host <相机IP> --password <配对密钥或SSH.CFG口令> exec "status"
+   python3 tools/s5_ssh_dev.py --host <相机IP> --password <配对密钥或SSH.CFG口令> pull "A:\S5_DK.LOG" S5_DK.LOG
    ```
 3. **真机已验证范围**：CPU3 `/dev/icc2` 门铃唤醒、`/dev/mem (O_SYNC)` 384 KiB 共享窗口、MT6630 独立 `ap0` 5 GHz WPA3-SAE/WPA2-PSK AP、`/dev/stpbt` BLE GATT 配对广播、`s5_sae.ko` 装卸载及与原厂 Wi-Fi 共存均已在真实 DC-S5 机身完成验证。
 

@@ -30,6 +30,7 @@ void     s5_auth_zero(void *p, uint32_t n);
 void     s5_auth_init(void);
 void     s5_auth_load_kv(void);
 void     s5_auth_prewarm(void);
+int      s5_auth_prewarm_step(uint32_t max_rounds);
 void     s5_auth_get_key(char out[S5_AUTH_KEY_LEN + 1u]);
 uint32_t s5_auth_get_epoch(void);
 int      s5_auth_rotate_epoch(char out_new_key[S5_AUTH_KEY_LEN + 1u]);

@@ -1633,7 +1633,7 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
         int nrc = s_api->net_get_status(&nst);
         if (nrc == S5_NET_ERR_NO_DAEMON) {
             /* Plain DEVKIT_BASE auto-fuse tripped: cleanly roll back wireless toggles */
-            if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held) {
+            if (s_enable_ap || s_ap_net_held || s_ble.bt_active || s_ble.net_held || s_ble.lease_held) {
                 lab_http_stop(&s_http);
                 s_enable_ap       = 0;
                 s_ap_net_held     = 0u;
@@ -1641,11 +1641,31 @@ static void lab_timer_cb(void *ctx, uint32_t now_ms) {
                 s_ble_manual      = 0u;
                 s_ble.bt_active   = 0u;
                 s_ble.net_held    = 0u;
+                s_ble.lease_held  = 0u;
+                s_ble.bt_cb_id    = -1;
+                s_ble.gatt.connected   = 0u;
+                s_ble.gatt.conn_handle = 0xFFFFu;
                 s_ble.ble_connected = 0u;
                 s_ble.ap_notified   = 0u;
                 if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
                     s_api->ui_invalidate();
             }
+        } else if (nrc == 0 && !nst.enabled &&
+                   (s_ble.bt_active || s_ble.net_held || s_ble.lease_held || s_ap_net_held)) {
+            /* s5_net was externally disabled (e.g. Core Wi-Fi menu or s5netd crash): clear stale flags */
+            lab_http_stop(&s_http);
+            s_ap_net_held     = 0u;
+            s_ap_wait_restart = 0u;
+            s_ble.bt_active   = 0u;
+            s_ble.net_held    = 0u;
+            s_ble.lease_held  = 0u;
+            s_ble.bt_cb_id    = -1;
+            s_ble.gatt.connected   = 0u;
+            s_ble.gatt.conn_handle = 0xFFFFu;
+            s_ble.ble_connected = 0u;
+            s_ble.ap_notified   = 0u;
+            if (s_api->ui_is_open && s_api->ui_is_open() && s_api->ui_invalidate)
+                s_api->ui_invalidate();
         } else if (nrc == 0) {
             static uint8_t s_prev_wifi_up = 0xFFu;
             if (nst.wifi_up != s_prev_wifi_up) {

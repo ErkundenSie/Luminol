@@ -77,6 +77,7 @@ void s5_pwr_init(void) {
     s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
     s_next_eye_sensor = 0;
 #ifndef S5_HOST_TEST
+    s5_hook_heal_stale_bl(VA_EYE_SENSOR_SW_CALL, 0xF911F7FFu);
     (void)s5_hook_bl(VA_EYE_SENSOR_SW_CALL, (void *)pwr_hook_eye_sensor,
                      &s_hk_eye_sensor, (void **)&s_next_eye_sensor);
 #endif
@@ -86,8 +87,10 @@ void s5_pwr_shutdown(void) {
     s_standby_armed = 0u;
     s5_dmb_sy();
 #ifndef S5_HOST_TEST
-    if (s_hk_eye_sensor != S5_HOOK_INVALID_ID)
+    if (s_hk_eye_sensor != S5_HOOK_INVALID_ID) {
         (void)s5_hook_remove(s_hk_eye_sensor);
+        s5_yield_ms(5u);
+    }
 #endif
     s_hk_eye_sensor   = S5_HOOK_INVALID_ID;
     s_next_eye_sensor = 0;

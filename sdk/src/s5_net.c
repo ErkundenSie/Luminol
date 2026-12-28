@@ -1107,6 +1107,7 @@ int s5_net_get_entropy(uint8_t out32[32]) {
             s5_auth_zero(out32, 32u);
             return S5_NET_ERR_DISABLED;
         }
+        if ((s1 & 1u) != 0u) continue; /* Writer in progress (odd/even seqlock) */
         net_dmb();
         for (uint32_t i = 0u; i < 32u; ++i) out32[i] = hdr->entropy[i];
         net_dmb();
@@ -2443,6 +2444,8 @@ void s5_net_release_owner(int32_t owner_slot) {
              net_cb_owned_by((const void *)s_net.bt_listeners[i].on_event, owner_slot)))
             has_any = 1;
     }
+    if (!has_any && s_net.bt_owner_refs[bt_owner_idx(owner_slot)] != 0u)
+        has_any = 1;
     if (!has_any && s_net.bt_lease_active && (int32_t)s_net.bt_lease_owner == owner_slot)
         has_any = 1;
     if (!has_any && net_cb_owned_by((const void *)s_net.c3_exec_cb, owner_slot))
@@ -2750,7 +2753,16 @@ int s5_bt_hci_send(const uint8_t *h4_pkt, uint32_t len) {
 }
 
 int s5_bt_scan_start(uint8_t active, uint16_t interval_ms, uint16_t window_ms, uint8_t mode) {
-    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    int32_t owner = bt_resolve_caller_owner((uintptr_t)__builtin_return_address(0));
+    s5_mutex_lock(&s_net.ctrl_lock);
+    if (!s_net.enabled) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_DISABLED;
+    }
+    if (!bt_lease_allows_owner_locked(owner)) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_BUSY;
+    }
     S5BtScanCfg cfg;
     cfg.enable      = 1u;
     cfg.active      = active ? 1u : 0u;
@@ -2758,15 +2770,28 @@ int s5_bt_scan_start(uint8_t active, uint16_t interval_ms, uint16_t window_ms, u
     cfg.filter_dup  = 0u;
     cfg.interval_ms = interval_ms ? interval_ms : 60u;
     cfg.window_ms   = window_ms ? window_ms : 30u;
-    return net_tx_push(S5_NET_MSG_BT_SCAN_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+    int rc = net_tx_push(S5_NET_MSG_BT_SCAN_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+    s5_mutex_unlock(&s_net.ctrl_lock);
+    return rc;
 }
 
 int s5_bt_scan_stop(void) {
-    if (!s_net.enabled) return S5_NET_ERR_DISABLED;
+    int32_t owner = bt_resolve_caller_owner((uintptr_t)__builtin_return_address(0));
+    s5_mutex_lock(&s_net.ctrl_lock);
+    if (!s_net.enabled) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_DISABLED;
+    }
+    if (!bt_lease_allows_owner_locked(owner)) {
+        s5_mutex_unlock(&s_net.ctrl_lock);
+        return S5_NET_ERR_BUSY;
+    }
     S5BtScanCfg cfg;
     uint8_t *p = (uint8_t *)&cfg;
     for (uint32_t i = 0u; i < sizeof(cfg); ++i) p[i] = 0u;
-    return net_tx_push(S5_NET_MSG_BT_SCAN_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+    int rc = net_tx_push(S5_NET_MSG_BT_SCAN_CFG, 0, &cfg, (uint16_t)sizeof(cfg));
+    s5_mutex_unlock(&s_net.ctrl_lock);
+    return rc;
 }
 
 int s5_bt_adv_start(const char *name, const uint8_t *mfg_data, uint8_t mfg_len, uint16_t interval_ms) {

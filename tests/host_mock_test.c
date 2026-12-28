@@ -5194,17 +5194,13 @@ static void test_geotag_core_and_l2cap(void) {
     assert(s_geo_host_gps_valid == 0u && gs.has_fix == 0u && gs.fw_dirty == 0u);
     assert(gs.has_any_gps_ts == 0u && gs.last_sync_ms == 0u);
 
-    /* 3b. Formatters: geo_fmt_u2, geo_fmt_hex2, geo_fmt_hms, geo_fmt_age, geo_fmt_deg4 */
+    /* 3b. Formatters: geo_fmt_u2, geo_fmt_hms, geo_fmt_age, geo_fmt_deg4 */
     {
         char fb[48];
         uint32_t fp = 0u;
         fb[0] = '\0';
         geo_fmt_hms(fb, &fp, sizeof(fb), 8u, 5u, 9u);
         assert(strcmp(fb, "08:05:09") == 0);
-        fp = 0u; fb[0] = '\0';
-        geo_fmt_hex2(fb, &fp, sizeof(fb), 0x0Au);
-        geo_fmt_hex2(fb, &fp, sizeof(fb), 0xF5u);
-        assert(strcmp(fb, "0AF5") == 0);
         fp = 0u; fb[0] = '\0';
         geo_fmt_age(fb, &fp, sizeof(fb), 45u);
         assert(strcmp(fb, "45s") == 0);
@@ -6673,6 +6669,9 @@ static void test_bt_lease_and_ble_bus(void) {
     assert(s5_bt_set_enabled(0, 0u) == S5_NET_OK); /* no-op for non-owner with 0 refs */
     s5_bt_test_set_caller_owner(3);
     assert(s5_bt_set_enabled(0, 0u) == S5_NET_OK);
+    /* CORE-P0-1: unleased s5_bt_set_enabled(1) released cleanly on owner unload */
+    assert(s5_bt_set_enabled(1, S5_BT_FLAG_NONE) == S5_NET_OK);
+    s5_net_release_owner(3);
     s5_bt_test_set_caller_owner(4);
     assert(s5_bt_lease_acquire("ok_now") == S5_NET_OK);
     assert(s5_bt_lease_release() == S5_NET_OK);
@@ -6695,6 +6694,8 @@ static void test_bt_lease_and_ble_bus(void) {
     assert(s5_bt_adv_raw(1u, 100u, dummy_adv, 3u, 0, 0u) == S5_NET_ERR_BUSY);
     assert(s5_bt_adv_stop() == S5_NET_ERR_BUSY);
     assert(s5_bt_hci_send(dummy_hci, 4u) == S5_NET_ERR_BUSY);
+    assert(s5_bt_scan_start(1u, 60u, 30u, 0u) == S5_NET_ERR_BUSY);
+    assert(s5_bt_scan_stop() == S5_NET_ERR_BUSY);
 
     /* BLE Bus must fail cleanly with BUSY while lumixlab holds the BT lease */
     S5BleEpOps gal_ops = { 0, bb_link_cb };

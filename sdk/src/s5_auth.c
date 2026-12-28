@@ -37,10 +37,14 @@ typedef struct {
     uint8_t  key_ok;
     uint8_t  kauth_ok;
     uint8_t  nonce_init;
-    uint8_t  pad[3];
+    uint8_t  kdf_step_ok;
+    uint8_t  pad[2];
+    uint32_t kdf_iter;
+    uint32_t kdf_epoch;
     uint8_t  eep_hash[32];
     uint8_t  nonce_chain[16];
     uint8_t  kauth[32];
+    uint8_t  kdf_state[32];
     char     key[S5_AUTH_KEY_LEN + 1u];
 } S5AuthState;
 
@@ -166,7 +170,10 @@ static void auth_ensure_kauth_outside(uint8_t out32[32]) {
     s5_mutex_lock(&s_auth_lock);
     if (s_auth.epoch == snap_epoch && !s_auth.kauth_ok) {
         auth_copy(s_auth.kauth, k_tmp, 32u);
-        s_auth.kauth_ok = 1u;
+        s_auth.kauth_ok    = 1u;
+        s_auth.kdf_step_ok = 0u;
+        s_auth.kdf_iter    = 0u;
+        s5_auth_zero(s_auth.kdf_state, (uint32_t)sizeof(s_auth.kdf_state));
     }
     s5_mutex_unlock(&s_auth_lock);
     if (out32) auth_copy(out32, k_tmp, 32u);
@@ -244,15 +251,89 @@ void s5_auth_load_kv(void) {
     s5_mutex_lock(&s_auth_lock);
     if (ep != s_auth.epoch) {
         __atomic_store_n(&s_auth.epoch, ep, __ATOMIC_RELEASE);
-        s_auth.key_ok   = 0u;
-        s_auth.kauth_ok = 0u;
+        s_auth.key_ok      = 0u;
+        s_auth.kauth_ok    = 0u;
+        s_auth.kdf_step_ok = 0u;
+        s_auth.kdf_iter    = 0u;
         s5_auth_zero(s_auth.kauth, (uint32_t)sizeof(s_auth.kauth));
+        s5_auth_zero(s_auth.kdf_state, (uint32_t)sizeof(s_auth.kdf_state));
     }
     s5_mutex_unlock(&s_auth_lock);
 }
 
 void s5_auth_prewarm(void) {
     auth_ensure_kauth_outside(0);
+}
+
+/* Incremental KDF prewarm: computes up to `max_rounds` SHA-256 iterations per call.
+ * Returns 1 when K_auth is fully derived, 0 when more slices are needed. */
+int s5_auth_prewarm_step(uint32_t max_rounds) {
+    if (max_rounds == 0u) max_rounds = 1u;
+    uint8_t k[32];
+    uint32_t iter = 0u, snap_epoch = 0u;
+    char key_copy[S5_AUTH_KEY_LEN + 1u];
+    int need_init = 0;
+
+    s5_mutex_lock(&s_auth_lock);
+    auth_ensure_key_locked();
+    if (s_auth.kauth_ok) {
+        s5_mutex_unlock(&s_auth_lock);
+        return 1;
+    }
+    snap_epoch = s_auth.epoch;
+    if (!s_auth.kdf_step_ok || s_auth.kdf_epoch != snap_epoch) {
+        for (uint32_t i = 0u; i <= S5_AUTH_KEY_LEN; ++i) key_copy[i] = s_auth.key[i];
+        need_init = 1;
+    } else {
+        auth_copy(k, s_auth.kdf_state, 32u);
+        iter = s_auth.kdf_iter;
+    }
+    s5_mutex_unlock(&s_auth_lock);
+
+    if (need_init) {
+        static const uint8_t k_dom[16] = {
+            'L','U','M','I','N','O','L','-','K','A','U','T','H','1',0,0
+        };
+        uint8_t init[22];
+        auth_copy(init, k_dom, 16u);
+        for (uint32_t i = 0u; i < S5_AUTH_KEY_LEN; ++i)
+            init[16u + i] = (uint8_t)key_copy[i];
+        s5_fw_sha256(init, (uint32_t)sizeof(init), k);
+        s5_auth_zero(init, (uint32_t)sizeof(init));
+        s5_auth_zero(key_copy, (uint32_t)sizeof(key_copy));
+        iter = 1u;
+    }
+
+    uint32_t end = iter + max_rounds;
+    if (end > S5_AUTH_KDF_ROUNDS || end < iter) end = S5_AUTH_KDF_ROUNDS;
+    uint8_t step[36];
+    for (; iter < end; ++iter) {
+        auth_copy(step, k, 32u);
+        auth_put_le32(step + 32u, iter);
+        s5_fw_sha256(step, (uint32_t)sizeof(step), k);
+    }
+    s5_auth_zero(step, (uint32_t)sizeof(step));
+
+    int done = (iter >= S5_AUTH_KDF_ROUNDS) ? 1 : 0;
+    s5_mutex_lock(&s_auth_lock);
+    if (s_auth.epoch == snap_epoch && !s_auth.kauth_ok) {
+        if (done) {
+            auth_copy(s_auth.kauth, k, 32u);
+            s_auth.kauth_ok    = 1u;
+            s_auth.kdf_step_ok = 0u;
+            s_auth.kdf_iter    = 0u;
+            s5_auth_zero(s_auth.kdf_state, (uint32_t)sizeof(s_auth.kdf_state));
+        } else {
+            auth_copy(s_auth.kdf_state, k, 32u);
+            s_auth.kdf_step_ok = 1u;
+            s_auth.kdf_epoch   = snap_epoch;
+            s_auth.kdf_iter    = iter;
+        }
+    }
+    int is_done = s_auth.kauth_ok ? 1 : 0;
+    s5_mutex_unlock(&s_auth_lock);
+    s5_auth_zero(k, (uint32_t)sizeof(k));
+    return is_done;
 }
 
 void s5_auth_get_key(char out[S5_AUTH_KEY_LEN + 1u]) {
@@ -267,29 +348,49 @@ uint32_t s5_auth_get_epoch(void) {
     return __atomic_load_n(&s_auth.epoch, __ATOMIC_ACQUIRE);
 }
 
+static volatile uint32_t s_auth_rotating = 0u;
+
 int s5_auth_rotate_epoch(char out_new_key[S5_AUTH_KEY_LEN + 1u]) {
-    uint32_t new_ep;
+    if (__sync_lock_test_and_set(&s_auth_rotating, 1u) != 0u)
+        return S5_AUTH_ERR_PERSIST;
+
+    uint32_t old_ep, new_ep;
     s5_mutex_lock(&s_auth_lock);
-    new_ep = s_auth.epoch + 1u;
+    old_ep = s_auth.epoch;
+    new_ep = old_ep + 1u;
+    if (new_ep == 0u) new_ep = 1u; /* Never wrap back to factory-default epoch 0 */
+    s5_mutex_unlock(&s_auth_lock);
+
+    /* Persist new epoch BEFORE mutating RAM state or revoking active sessions,
+     * so SD-card removal / full / write-protect never leaves RAM & NAND split-brained. */
+    S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
+    if (kv == S5_KV_INVALID_HANDLE || s5_kv_set_u32(kv, S5_AUTH_KV_EPOCH_KEY, new_ep) != S5_KV_OK) {
+        __atomic_store_n(&s_auth_rotating, 0u, __ATOMIC_RELEASE);
+        return S5_AUTH_ERR_PERSIST;
+    }
+    if (s5_kv_flush() != S5_KV_OK) {
+        (void)s5_kv_set_u32(kv, S5_AUTH_KV_EPOCH_KEY, old_ep);
+        __atomic_store_n(&s_auth_rotating, 0u, __ATOMIC_RELEASE);
+        return S5_AUTH_ERR_PERSIST;
+    }
+
+    s5_mutex_lock(&s_auth_lock);
     __atomic_store_n(&s_auth.epoch, new_ep, __ATOMIC_RELEASE);
     s_auth.key_ok        = 0u;
     s_auth.kauth_ok      = 0u;
+    s_auth.kdf_step_ok   = 0u;
+    s_auth.kdf_iter      = 0u;
     s_auth.fail_count    = 0u;
     s_auth.lock_active   = 0u;
     s_auth.lock_until_ms = 0u;
     s5_auth_zero(s_auth.kauth, (uint32_t)sizeof(s_auth.kauth));
+    s5_auth_zero(s_auth.kdf_state, (uint32_t)sizeof(s_auth.kdf_state));
     auth_ensure_key_locked();
     if (out_new_key) {
         for (uint32_t i = 0u; i <= S5_AUTH_KEY_LEN; ++i) out_new_key[i] = s_auth.key[i];
     }
     s5_mutex_unlock(&s_auth_lock);
-
-    S5KvHandle kv = s5_kv_open_internal(S5_KV_SYS_MOD_NAME, 1u);
-    if (kv == S5_KV_INVALID_HANDLE ||
-        s5_kv_set_u32(kv, S5_AUTH_KV_EPOCH_KEY, new_ep) != S5_KV_OK ||
-        s5_kv_flush() != S5_KV_OK) {
-        return S5_AUTH_ERR_PERSIST;
-    }
+    __atomic_store_n(&s_auth_rotating, 0u, __ATOMIC_RELEASE);
     return S5_AUTH_OK;
 }
 

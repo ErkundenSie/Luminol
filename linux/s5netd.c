@@ -784,9 +784,11 @@ static void refresh_entropy(volatile uint8_t *shm) {
         }
         (void)sys_close(fd);
         if (got == 32) {
+            hdr->entropy_seq++; /* Odd: writer active */
+            dmb_sy();
             for (uint32_t i = 0u; i < 32u; ++i) hdr->entropy[i] = tmp[i];
             dmb_sy();
-            hdr->entropy_seq++;
+            hdr->entropy_seq++; /* Even: coherent snapshot ready */
             dmb_sy();
         }
     }

@@ -123,8 +123,13 @@ static int32_t          s_clk_en            = 1;
 static int32_t          s_lp_ble            = 1;
 static int32_t          s_hud_en            = 1;
 static uint8_t          s_boot_ready        = 0u;
+static uint8_t          s_ep_registered     = 0u;
 static uint8_t          s_ep_active         = 0u;
 static uint8_t          s_last_notified_fix = 0u;
+static uint8_t          s_hud_vis_state     = 0xFFu;
+static uint8_t          s_hud_poked_con     = 0xFFu;
+static uint32_t         s_hud_poked_col     = 0u;
+static uint8_t          s_link_poll_div     = 0u;
 static volatile uint8_t s_deinited          = 0u;
 static volatile uint32_t s_hud_rendered_col = 0u;
 static volatile uint8_t  s_hud_rendered_con = 0xFFu;
@@ -161,7 +166,15 @@ static void geo_sync_hud_vis(void) {
     uint32_t fl = geo_core_lock(&s_geo);
     uint8_t geo_en = s_geo.enabled;
     geo_core_unlock(&s_geo, fl);
-    (void)s_api->ui_set_hud_visible(s_hud, (geo_en && s_hud_en) ? 1 : 0);
+    uint8_t want = (geo_en && s_hud_en) ? 1u : 0u;
+    if (want == s_hud_vis_state)
+        return;
+    s_hud_vis_state = want;
+    if (!want) {
+        s_hud_poked_con = 0xFFu;
+        s_hud_poked_col = 0u;
+    }
+    (void)s_api->ui_set_hud_visible(s_hud, (int)want);
 }
 
 static int geo_is_clean_live_view(void) {
@@ -257,7 +270,10 @@ static void geo_hud_poke_if_changed(void) {
     if (!geo_is_clean_live_view()) return;
     uint8_t con = 0u;
     uint32_t col = geo_hud_pick_color(&con);
-    if (col != s_hud_rendered_col || con != s_hud_rendered_con) {
+    if ((col != s_hud_rendered_col || con != s_hud_rendered_con) &&
+        (col != s_hud_poked_col || con != s_hud_poked_con)) {
+        s_hud_poked_col = col;
+        s_hud_poked_con = con;
         if (s_api && s_api->ui_set_hud_visible)
             (void)s_api->ui_set_hud_visible(s_hud, 1);
     }
@@ -340,7 +356,7 @@ static void geo_ep_time_rx(void *ctx, uint8_t ep_id, uint8_t seq, uint8_t flags,
 
 static void geo_ep_on_link(void *ctx, uint32_t ev, uint32_t arg) {
     (void)ctx;
-    if (s_deinited) return;
+    if (s_deinited || !s_enable) return;
     geo_publish_link_snap();
     if (ev == S5_BLE_EV_CONNECTED) {
         geo_log_kv2("BLE_conn", "hdl", (int32_t)arg, 0, 0);
@@ -392,6 +408,23 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
 
     uint32_t now_ms = (tick_ms != 0u) ? tick_ms : geo_now_ms();
     int need_ui = 0;
+
+    if ((++s_link_poll_div & 1u) == 0u) {
+        uint32_t fl_p = geo_core_lock(&s_geo);
+        uint8_t prev_con  = s_geo.link_connected;
+        uint8_t prev_busy = s_geo.link_lease_busy;
+        int8_t  prev_err  = s_geo.link_bt_err;
+        geo_core_unlock(&s_geo, fl_p);
+        if (!prev_con) {
+            geo_publish_link_snap();
+            fl_p = geo_core_lock(&s_geo);
+            if (s_geo.link_connected != prev_con || s_geo.link_lease_busy != prev_busy ||
+                s_geo.link_bt_err != prev_err) {
+                need_ui = 1;
+            }
+            geo_core_unlock(&s_geo, fl_p);
+        }
+    }
 
     uint32_t did = geo_service_on_ui(&s_geo, now_ms);
     uint8_t notify_cmd = 0u;
@@ -448,15 +481,28 @@ static void geo_timer_cb(void *ctx, uint32_t tick_ms) {
  * ============================================================================ */
 
 static int geo_register_eps(void) {
-    if (!s_ble_bus || !s_ble_bus->register_ep) return S5_NET_ERR_DISABLED;
+    if (s_ep_registered) return 0;
+    if (!s_ble_bus || !s_ble_bus->register_ep || !s_ble_bus->unregister_ep) return S5_NET_ERR_DISABLED;
     int rc = s_ble_bus->register_ep(S5_BLE_EP_GPS, &k_geo_gps_ops, 0);
     if (rc != 0) return rc;
     rc = s_ble_bus->register_ep(S5_BLE_EP_TIME, &k_geo_time_ops, 0);
-    if (rc != 0) return rc;
-    return s_ble_bus->register_ep(S5_BLE_EP_CAM_STATUS, &k_geo_status_ops, 0);
+    if (rc != 0) {
+        (void)s_ble_bus->unregister_ep(S5_BLE_EP_GPS);
+        return rc;
+    }
+    rc = s_ble_bus->register_ep(S5_BLE_EP_CAM_STATUS, &k_geo_status_ops, 0);
+    if (rc != 0) {
+        (void)s_ble_bus->unregister_ep(S5_BLE_EP_TIME);
+        (void)s_ble_bus->unregister_ep(S5_BLE_EP_GPS);
+        return rc;
+    }
+    s_ep_registered = 1u;
+    return 0;
 }
 
 static void geo_unregister_eps(void) {
+    if (!s_ep_registered) return;
+    s_ep_registered = 0u;
     if (!s_ble_bus || !s_ble_bus->unregister_ep) return;
     (void)s_ble_bus->unregister_ep(S5_BLE_EP_GPS);
     (void)s_ble_bus->unregister_ep(S5_BLE_EP_TIME);
@@ -476,11 +522,16 @@ static int geo_apply_enable(int enable) {
         s_last_notified_fix = 0u;
         uint32_t fl = geo_core_lock(&s_geo);
         s_geo.enabled = 0u;
+        s_geo.has_fix = 0u;
         geo_core_unlock(&s_geo, fl);
         geo_clear_now_on_unload(&s_geo);
 
-        if (was_act && s_ble_bus && s_ble_bus->set_active)
-            (void)s_ble_bus->set_active(S5_BLE_EP_GPS, 0);
+        if (was_act) {
+            geo_send_status_notify(GEO_CMD_INFO);
+            if (s_ble_bus && s_ble_bus->set_active)
+                (void)s_ble_bus->set_active(S5_BLE_EP_GPS, 0);
+        }
+        geo_unregister_eps();
         geo_publish_link_snap();
         geo_sync_hud_vis();
         return 0;
@@ -489,21 +540,35 @@ static int geo_apply_enable(int enable) {
     if (s_deinited) return S5_NET_ERR_DISABLED;
     if (!s_ble_bus || !s_ble_bus->set_active) return S5_NET_ERR_DISABLED;
 
+    int reg_rc = geo_register_eps();
+    if (reg_rc != 0) return reg_rc;
+
     if (!s_ep_active) {
         int rc = s_ble_bus->set_active(S5_BLE_EP_GPS, 1);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            geo_unregister_eps();
+            return rc;
+        }
         s_ep_active = 1u;
     }
 
     if (s_ble_bus->set_low_power)
         (void)s_ble_bus->set_low_power(s_lp_ble);
 
+    if (s_timer == S5_SCHED_INVALID_HANDLE && s_api->sched_add_timer) {
+        s_timer = s_api->sched_add_timer(GEO_TIMER_PERIOD_MS, geo_timer_cb, 0);
+        if (s_timer == S5_SCHED_INVALID_HANDLE) {
+            s_ep_active = 0u;
+            (void)s_ble_bus->set_active(S5_BLE_EP_GPS, 0);
+            geo_unregister_eps();
+            return S5_NET_ERR_BUSY;
+        }
+    }
+
     uint32_t fl = geo_core_lock(&s_geo);
     s_geo.enabled     = 1u;
     s_geo.clk_enabled = s_clk_en ? 1u : 0u;
     geo_core_unlock(&s_geo, fl);
-    if (s_timer == S5_SCHED_INVALID_HANDLE && s_api->sched_add_timer)
-        s_timer = s_api->sched_add_timer(GEO_TIMER_PERIOD_MS, geo_timer_cb, 0);
 
     geo_publish_link_snap();
     geo_sync_hud_vis();
@@ -751,15 +816,20 @@ static int geotag_on_register(const S5PluginCtx *ctx) {
     s_clk_en            = 1;
     s_lp_ble            = 1;
     s_hud_en            = 1;
+    s_ep_registered     = 0u;
     s_ep_active         = 0u;
     s_last_notified_fix = 0u;
+    s_hud_vis_state     = 0xFFu;
+    s_hud_poked_con     = 0xFFu;
+    s_hud_poked_col     = 0u;
+    s_link_poll_div     = 0u;
     s_hud_rendered_col  = 0u;
     s_hud_rendered_con  = 0xFFu;
     s_timer             = S5_SCHED_INVALID_HANDLE;
     s_hud               = S5_UI_INVALID_HANDLE;
 
     geo_core_init(&s_geo);
-    (void)geo_register_eps();
+    /* Lazy BLE endpoint registration happens in geo_apply_enable(1) -> 0 B heap/slot overhead when OFF. */
 
     s_kv = api->kv_open_self();
     int32_t v = 0;
@@ -817,7 +887,24 @@ static void geotag_on_deinit(const S5PluginCtx *ctx, s5_deinit_reason_t reason) 
             geo_fw_gps_clear_poweroff();
         return;
     }
-    (void)geo_apply_enable(0);
+    /* Safe across both uiTSK and DevLink PTP hot-unload task: use pure-RAM GPS clear
+     * instead of invoking Panasonic OSD notifier 0x0683291C off uiTSK. */
+    if (s_geo.has_fix || s_geo.fw_dirty)
+        geo_fw_gps_clear_poweroff();
+    if (s_timer != S5_SCHED_INVALID_HANDLE && s_api && s_api->sched_del_timer) {
+        (void)s_api->sched_del_timer(s_timer);
+        s_timer = S5_SCHED_INVALID_HANDLE;
+    }
+    if (s_ep_active && s_ble_bus && s_ble_bus->set_active) {
+        uint32_t fl = geo_core_lock(&s_geo);
+        s_geo.enabled  = 0u;
+        s_geo.has_fix  = 0u;
+        s_geo.fw_dirty = 0u;
+        geo_core_unlock(&s_geo, fl);
+        geo_send_status_notify(GEO_CMD_INFO);
+        (void)s_ble_bus->set_active(S5_BLE_EP_GPS, 0);
+        s_ep_active = 0u;
+    }
     geo_unregister_eps();
 }
 

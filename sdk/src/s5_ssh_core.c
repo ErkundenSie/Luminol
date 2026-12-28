@@ -374,8 +374,10 @@ static void sshc_free_runtime(void) {
         s_cmd_out_box     = 0;
         s_watch_ring_box  = 0;
         s_ssh_bt_box      = 0;
-        if (rt)
+        if (rt) {
+            s5_auth_zero(rt->srv.password, (uint32_t)sizeof(rt->srv.password));
             s5_heap_free(rt);
+        }
     }
     sshc_reset_ring_counters();
 }

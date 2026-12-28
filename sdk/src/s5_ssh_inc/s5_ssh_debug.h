@@ -516,8 +516,14 @@ static void dbg_handle_trace_add(const S5CoreApi *api, SshServer *srv, const cha
     }
 
     int slot = -1;
-    for (uint32_t i = 0u; i < SSH_TRACE_MAX_SLOTS; ++i) {
-        if (!s_trace_slots[i].active) { slot = (int)i; break; }
+    static uint32_t s_trace_alloc_cursor = 0u;
+    for (uint32_t off = 0u; off < SSH_TRACE_MAX_SLOTS; ++off) {
+        uint32_t i = (s_trace_alloc_cursor + off) % SSH_TRACE_MAX_SLOTS;
+        if (!s_trace_slots[i].active) {
+            slot = (int)i;
+            s_trace_alloc_cursor = (i + 1u) % SSH_TRACE_MAX_SLOTS;
+            break;
+        }
     }
     if (slot < 0) {
         ssh_send_chan_str(srv, "ERR trace table full (8 max; run trace_del first)\n", 1);
@@ -736,6 +742,8 @@ static void dbg_handle_trace_del(const S5CoreApi *api, SshServer *srv, const cha
             return;
         }
     }
+    if (removed > 0u && api->yield_ms)
+        api->yield_ms(20u); /* Allow any in-flight SMP core to exit trampoline before slot reuse */
     uint32_t p = 0u;
     sb_str(s_cmd_out, &p, sizeof(s_cmd_out), "OK removed ");
     sb_u32(s_cmd_out, &p, sizeof(s_cmd_out), removed);

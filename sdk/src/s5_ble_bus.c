@@ -169,7 +169,8 @@ typedef struct {
     uint8_t  status;
     uint8_t  kick_sent;
     uint8_t  chal_read;
-    uint8_t  pad[2];
+    uint8_t  revoked;
+    uint8_t  kick_pending;
     uint16_t retry_sec;
     uint16_t pad2;
     uint32_t deadline_ms;
@@ -375,8 +376,10 @@ static __attribute__((noinline)) void bus_flush_outbox(S5BleBusCtx *b) {
         int rc = s5_bt_adv_raw(1u, intv, adv, (uint8_t)sizeof(adv), sr, (uint8_t)(nlen + 2u));
         if (rc == 0) {
             s5_mutex_lock(&s_bus_lock);
-            b->adv_slow = slow_mode ? 1u : 0u;
-            if (!slow_mode) b->adv_start_ms = s5_sys_tick_ms();
+            if (b->bus_active) {
+                b->adv_slow = slow_mode ? 1u : 0u;
+                if (!slow_mode) b->adv_start_ms = s5_sys_tick_ms();
+            }
             s5_mutex_unlock(&s_bus_lock);
         }
     }
@@ -465,9 +468,25 @@ static void bus_auth_notify_locked(S5BleBusCtx *b) {
     (void)s5_gatt_notify(&b->gatt, BUS_CH_AUTH, rsp, 20u);
 }
 
+static int bus_is_authed_locked(const S5BleBusCtx *b) {
+    return (b && b->auth.authed && !b->auth.revoked &&
+            s5_auth_get_epoch() == b->auth.epoch) ? 1 : 0;
+}
+
 static void bus_auth_prewarm_job(void *ctx) {
     (void)ctx;
-    s5_auth_prewarm();
+    /* Chunked KDF prewarm: bounded <= ~2 ms per s5_sched deferred tick. */
+    if (!s5_auth_prewarm_step(500u)) {
+        S5BleBusCtx *b = bus_acquire_ctx(0);
+        if (b) {
+            s5_mutex_lock(&s_bus_lock);
+            int active = b->bus_active ? 1 : 0;
+            s5_mutex_unlock(&s_bus_lock);
+            if (active)
+                (void)s5_sched_post_deferred(0u, S5_SCHED_PRIO_LOW, bus_auth_prewarm_job, 0);
+            bus_release_ctx();
+        }
+    }
 }
 
 static void bus_reset_gatt_link_locked(S5BleBusCtx *b) {
@@ -503,11 +522,18 @@ static void bus_wifi_clear_locked(S5BleBusCtx *b) {
  * all external IPC (galios / s5_net) executes strictly outside s_bus_lock.
  * ============================================================================ */
 
-static const S5GaliosSvc *bus_query_galios_svc(void) {
-    const S5GaliosSvc *svc = (const S5GaliosSvc *)s5_service_query(S5_SVC_GALIOS, S5_GALIOS_SVC_VER);
-    if (!svc || svc->struct_size < (uint32_t)sizeof(S5GaliosSvc))
+static const S5GaliosSvc *bus_acquire_galios_svc(void) {
+    const S5GaliosSvc *svc = (const S5GaliosSvc *)s5_service_acquire(S5_SVC_GALIOS, S5_GALIOS_SVC_VER);
+    if (!svc) return 0;
+    if (svc->struct_size < (uint32_t)sizeof(S5GaliosSvc)) {
+        s5_service_release(S5_SVC_GALIOS);
         return 0;
+    }
     return svc;
+}
+
+static void bus_release_galios_svc(const S5GaliosSvc *svc) {
+    if (svc) s5_service_release(S5_SVC_GALIOS);
 }
 
 static int bus_is_ap_iface(const S5NetStatus *ns) {
@@ -592,12 +618,16 @@ static __attribute__((noinline)) void bus_wifi_process_ui(S5BleBusCtx *b, uint32
                                                           uint8_t cmd_flags, uint8_t seq,
                                                           int refresh_snap, int check_change) {
     int should_notify = 0;
-    const S5GaliosSvc *gal = bus_query_galios_svc();
+    const S5GaliosSvc *gal = bus_acquire_galios_svc();
 
     if (has_cmd) {
         int silent_poll = (op == BUS_WIFI_CMD_QUERY && seq == 0u) ? 1 : 0;
         s5_mutex_lock(&s_bus_lock);
-        if (!b->bus_active) { s5_mutex_unlock(&s_bus_lock); return; }
+        if (!b->bus_active || !b->gatt.connected || !bus_is_authed_locked(b)) {
+            s5_mutex_unlock(&s_bus_lock);
+            bus_release_galios_svc(gal);
+            return;
+        }
         if (!silent_poll) {
             b->wifi_last_seq = seq;
             b->wifi_err_code = BUS_WIFI_ERR_NONE;
@@ -657,6 +687,7 @@ static __attribute__((noinline)) void bus_wifi_process_ui(S5BleBusCtx *b, uint32
                 s5_mutex_unlock(&s_bus_lock);
                 if (stopped) {
                     if (rc == 0 && gal->remote_stop) (void)gal->remote_stop(0u);
+                    bus_release_galios_svc(gal);
                     return;
                 }
             } else {
@@ -680,10 +711,10 @@ static __attribute__((noinline)) void bus_wifi_process_ui(S5BleBusCtx *b, uint32
     }
 
     s5_mutex_lock(&s_bus_lock);
-    if (!b->bus_active) { s5_mutex_unlock(&s_bus_lock); return; }
+    if (!b->bus_active) { s5_mutex_unlock(&s_bus_lock); bus_release_galios_svc(gal); return; }
     int do_work = (b->wifi_starting || should_notify || refresh_snap || check_change || b->wifi_err_code == BUS_WIFI_ERR_FAILED);
     s5_mutex_unlock(&s_bus_lock);
-    if (!do_work) return;
+    if (!do_work) { bus_release_galios_svc(gal); return; }
 
     S5GaliosWifiInfo gi;
     s5_gatt_memset(&gi, 0u, (uint32_t)sizeof(gi));
@@ -695,7 +726,7 @@ static __attribute__((noinline)) void bus_wifi_process_ui(S5BleBusCtx *b, uint32
     int wifi_up = (has_ns && ns.wifi_up && ns.ipv4_be != 0u) ? 1 : 0;
 
     s5_mutex_lock(&s_bus_lock);
-    if (!b->bus_active) { s5_mutex_unlock(&s_bus_lock); return; }
+    if (!b->bus_active) { s5_mutex_unlock(&s_bus_lock); bus_release_galios_svc(gal); return; }
     if (!has_cmd && !b->wifi_starting && b->wifi_err_code != BUS_WIFI_ERR_NONE && wifi_up) {
         b->wifi_err_code = BUS_WIFI_ERR_NONE;
         should_notify    = 1;
@@ -733,35 +764,44 @@ static __attribute__((noinline)) void bus_wifi_process_ui(S5BleBusCtx *b, uint32
             s5_gatt_memcpy(b->wifi_pkt_buf, tmp, n);
             b->wifi_pkt_len = n;
         }
-        if ((should_notify || ((refresh_snap || check_change) && changed)) && b->gatt.connected && b->auth.authed)
+        if ((should_notify || ((refresh_snap || check_change) && changed)) && b->gatt.connected && bus_is_authed_locked(b))
             (void)s5_gatt_notify(&b->gatt, BUS_CH_WIFI_CTRL, b->wifi_pkt_buf, b->wifi_pkt_len);
     }
     s5_mutex_unlock(&s_bus_lock);
+    bus_release_galios_svc(gal);
     bus_flush_outbox(b);
 }
 
+static __attribute__((noinline)) void bus_drain_events(S5BleBusCtx *b);
+static void bus_auth_revoke_locked(S5BleBusCtx *b);
 static void bus_wifi_deferred_job(void *ctx) {
     (void)ctx;
     S5BleBusCtx *b = bus_acquire_ctx(0);
     if (!b) return;
-    int has_cmd = 0, active = 0;
+    int has_cmd = 0, active = 0, revoked = 0;
     uint8_t op = 0u, fl = 0u, seq = 0u;
     s5_mutex_lock(&s_bus_lock);
     b->wifi_job_pend = 0u;
     active = b->bus_active ? 1 : 0;
-    if (active && b->gatt.connected && b->auth.authed && b->wifi_cmd_pend) {
+    if (active && b->gatt.connected && b->auth.authed && !bus_is_authed_locked(b)) {
+        bus_auth_revoke_locked(b);
+        revoked = 1;
+    } else if (active && b->gatt.connected && bus_is_authed_locked(b) && b->wifi_cmd_pend) {
         has_cmd = 1;
         op = b->wifi_cmd_op; fl = b->wifi_cmd_flags; seq = b->wifi_cmd_seq;
         b->wifi_cmd_pend = 0u;
     }
     s5_mutex_unlock(&s_bus_lock);
-    if (active && has_cmd)
+    if (revoked) {
+        bus_flush_outbox(b);
+        bus_drain_events(b);
+    } else if (active && has_cmd) {
         bus_wifi_process_ui(b, s5_sys_tick_ms(), 1, op, fl, seq, 0, 0);
+    }
     bus_release_ctx();
 }
 
 
-static __attribute__((noinline)) void bus_drain_events(S5BleBusCtx *b);
 static void bus_schedule_wifi_job_locked(S5BleBusCtx *b) {
     if (b->wifi_job_pend) return;
     b->wifi_job_pend = 1u;
@@ -801,7 +841,7 @@ static __attribute__((noinline)) void bus_process_auth_verify(S5BleBusCtx *b) {
     s5_mutex_lock(&s_bus_lock);
     if (b->bus_active && b->gatt.connected &&
         b->gatt.conn_handle == conn_h && b->gatt.conn_count == conn_gen &&
-        !b->auth.authed) {
+        !b->auth.authed && !b->auth.revoked) {
         if (rc == S5_AUTH_OK && s5_auth_get_epoch() == epoch_snap) {
             uint32_t now_ms    = s5_sys_tick_ms();
             b->auth.authed     = 1u;
@@ -860,6 +900,8 @@ static int bus_gatt_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint
     S5BleBusCtx *b = (S5BleBusCtx *)user_ctx;
     if (!b || !out) return 0;
     if (char_id == BUS_CH_AUTH && cap >= 20u) {
+        if (b->auth.revoked)
+            return 0;
         if (!b->auth.authed && !b->auth.chal_read) {
             b->auth.chal_read   = 1u;
             b->auth.deadline_ms = s5_sys_tick_ms() + BUS_AUTH_TIMEOUT_ENTRY_MS;
@@ -868,7 +910,9 @@ static int bus_gatt_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint
         return 20;
     }
     if (char_id == BUS_CH_WIFI_CTRL && cap >= 16u) {
-        if (!b->auth.authed) {
+        if (b->auth.authed && !bus_is_authed_locked(b))
+            bus_auth_revoke_locked(b);
+        if (!bus_is_authed_locked(b)) {
             s5_gatt_memset(out, 0u, 16u);
             out[0] = BUS_WIFI_PROTO_VER;
             out[1] = BUS_WIFI_ST_LOCKED;
@@ -885,7 +929,9 @@ static int bus_gatt_on_read(void *user_ctx, uint16_t char_id, uint8_t *out, uint
         return 16;
     }
     if (char_id == BUS_CH_STATUS && cap >= 8u) {
-        if (!b->auth.authed) {
+        if (b->auth.authed && !bus_is_authed_locked(b))
+            bus_auth_revoke_locked(b);
+        if (!bus_is_authed_locked(b)) {
             s5_gatt_memset(out, 0u, 8u);
             out[0] = 1u;
             out[3] = 0xFFu;
@@ -910,13 +956,19 @@ static void bus_auth_revoke_locked(S5BleBusCtx *b) {
     b->cp_armed      = 0u;
     b->wifi_cmd_pend = 0u;
     b->wifi_poll_div = 0u;
+    b->wifi_pkt_len  = 0u;
+    s5_auth_zero(b->wifi_pkt_buf, (uint32_t)sizeof(b->wifi_pkt_buf));
     bus_auth_reset_locked(b);
-    bus_queue_link_ev_locked(b, S5_BLE_EV_DISCONNECTED, (uint32_t)ch);
+    b->auth.revoked      = 1u;
+    b->auth.kick_pending = (ch != 0xFFFFu) ? 1u : 0u;
+    bus_queue_link_ev_locked(b, S5_BLE_EV_DISCONNECTED, 0x16u);
     if (ch != 0xFFFFu) {
         uint8_t disc[7];
         bus_build_hci_disc(disc, ch);
-        if (bus_hci_tx_queued(b, disc, 7u) == 0)
-            b->auth.kick_sent = 1u;
+        if (bus_hci_tx_queued(b, disc, 7u) == 0) {
+            b->auth.kick_sent    = 1u;
+            b->auth.kick_pending = 0u;
+        }
     }
 }
 
@@ -927,6 +979,7 @@ static void bus_gatt_on_write(void *user_ctx, uint16_t char_id, const uint8_t *d
     if (!b || !data || len == 0u) return;
 
     if (char_id == BUS_CH_AUTH) {
+        if (b->auth.revoked) return;
         if (b->auth.authed) {
             bus_auth_notify_locked(b);
             return;
@@ -941,12 +994,12 @@ static void bus_gatt_on_write(void *user_ctx, uint16_t char_id, const uint8_t *d
         }
         return;
     }
-    if (!b->auth.authed)
-        return;
-    if (s5_auth_get_epoch() != b->auth.epoch) {
+    if (b->auth.authed && !bus_is_authed_locked(b)) {
         bus_auth_revoke_locked(b);
         return;
     }
+    if (!bus_is_authed_locked(b))
+        return;
 
     if (char_id == BUS_CH_GPS_FIX) {
         bus_queue_rx_locked(b, S5_BLE_EP_GPS, 0u, 0u, data, len);
@@ -981,17 +1034,19 @@ static void bus_gatt_on_conn(void *user_ctx, uint32_t ev, uint32_t arg) {
         b->cp_armed      = 0u;
         b->wifi_cmd_pend = 0u;
         b->wifi_poll_div = 0u;
+        b->wifi_pkt_len  = 0u;
+        s5_auth_zero(b->wifi_pkt_buf, (uint32_t)sizeof(b->wifi_pkt_buf));
         bus_auth_reset_locked(b);
         if (was_authed)
             bus_queue_link_ev_locked(b, S5_BLE_EV_DISCONNECTED, arg);
         if (b->bus_active)
             bus_request_adv_locked(b, 0);
     } else if (ev == S5_GATT_EV_MTU_CHANGED) {
-        if (b->auth.authed) bus_queue_link_ev_locked(b, S5_BLE_EV_MTU_CHANGED, arg);
+        if (bus_is_authed_locked(b)) bus_queue_link_ev_locked(b, S5_BLE_EV_MTU_CHANGED, arg);
     } else if (ev == S5_GATT_EV_CONN_UPDATED) {
-        if (b->auth.authed) bus_queue_link_ev_locked(b, S5_BLE_EV_CONN_UPDATED, arg);
+        if (bus_is_authed_locked(b)) bus_queue_link_ev_locked(b, S5_BLE_EV_CONN_UPDATED, arg);
     } else if (ev == S5_GATT_EV_CP_RSP) {
-        if (b->auth.authed) bus_queue_link_ev_locked(b, S5_BLE_EV_CP_RSP, arg);
+        if (bus_is_authed_locked(b)) bus_queue_link_ev_locked(b, S5_BLE_EV_CP_RSP, arg);
     }
 }
 
@@ -1022,6 +1077,8 @@ static __attribute__((noinline)) void bus_drain_events(S5BleBusCtx *b) {
         rx_cb(rx_ctx, rx.ep_id, rx.seq, rx.flags, rx.data, rx.len);
         s5_mutex_lock(&s_bus_lock);
         b->eps[slot].inflight--;
+        if (!b->eps[slot].used && b->eps[slot].inflight == 0u)
+            b->eps[slot].owner_slot = -1;
         s5_mutex_unlock(&s_bus_lock);
     }
 
@@ -1050,6 +1107,8 @@ static __attribute__((noinline)) void bus_drain_events(S5BleBusCtx *b) {
                 lcb(lctx, lev.ev, lev.arg);
                 s5_mutex_lock(&s_bus_lock);
                 b->eps[i].inflight--;
+                if (!b->eps[i].used && b->eps[i].inflight == 0u)
+                    b->eps[i].owner_slot = -1;
                 s5_mutex_unlock(&s_bus_lock);
             }
         }
@@ -1105,6 +1164,7 @@ static void bus_stop_hardware_ctrl_locked(S5BleBusCtx *b, int notify_stopped) {
     uint16_t conn_h = 0xFFFFu;
     uint8_t was_conn = 0u;
 
+    s5_mutex_lock(&s_bus_tx_lock);
     s5_mutex_lock(&s_bus_lock);
     b->bus_active = 0u;
     was_bt    = b->bt_held;    b->bt_held    = 0u;
@@ -1147,10 +1207,11 @@ static void bus_stop_hardware_ctrl_locked(S5BleBusCtx *b, int notify_stopped) {
         BUS_CORE_BT_LEAVE(sv);
     }
     if (was_net) (void)s5_net_set_enabled(0);
+    s5_mutex_unlock(&s_bus_tx_lock);
 }
 
 static void bus_timer_step(S5BleBusCtx *b, uint32_t now_ms) {
-    int fused = 0, need_bt_retry = 0, retry_failed = 0, do_auth_verify = 0;
+    int fused = 0, need_bt_retry = 0, retry_failed = 0, do_auth_verify = 0, did_revoke = 0;
     int wifi_has_cmd = 0, wifi_refresh = 0, wifi_starting = 0, wifi_err = 0, wifi_check_chg = 0;
     uint8_t wifi_op = 0u, wifi_fl = 0u, wifi_seq = 0u;
     uint8_t connected = 0u, authed = 0u;
@@ -1165,19 +1226,28 @@ static void bus_timer_step(S5BleBusCtx *b, uint32_t now_ms) {
         fused = 1;
     } else {
         connected   = b->gatt.connected;
-        authed      = b->auth.authed;
+        authed      = bus_is_authed_locked(b) ? 1u : 0u;
         bt_retry_ms = b->bt_retry_ms;
-        if (connected && authed && s5_auth_get_epoch() != b->auth.epoch) {
+        if (connected && b->auth.authed && !authed) {
             bus_auth_revoke_locked(b);
-            authed = 0u;
+            did_revoke = 1;
+        }
+        if (connected && b->auth.kick_pending && !b->auth.kick_sent &&
+            b->gatt.conn_handle != 0xFFFFu) {
+            uint8_t disc[7];
+            bus_build_hci_disc(disc, b->gatt.conn_handle);
+            if (bus_hci_tx_queued(b, disc, 7u) == 0) {
+                b->auth.kick_sent    = 1u;
+                b->auth.kick_pending = 0u;
+            }
         }
         if (b->bt_held && !connected && !b->adv_slow && b->adv_start_ms != 0u) {
             if ((int32_t)(now_ms - b->adv_start_ms) >= (int32_t)BUS_ADV_SLOW_DELAY_MS)
                 bus_request_adv_locked(b, 1);
         }
-        if (connected && !authed && b->auth.pend)
+        if (connected && !authed && !b->auth.revoked && b->auth.pend)
             do_auth_verify = 1;
-        if (connected && !authed && !b->auth.kick_sent &&
+        if (connected && !authed && !b->auth.revoked && !b->auth.kick_sent &&
             b->gatt.conn_handle != 0xFFFFu &&
             (int32_t)(now_ms - b->auth.deadline_ms) >= 0) {
             uint8_t disc[7];
@@ -1212,6 +1282,10 @@ static void bus_timer_step(S5BleBusCtx *b, uint32_t now_ms) {
     }
     s5_mutex_unlock(&s_bus_lock);
 
+    if (did_revoke) {
+        bus_flush_outbox(b);
+        bus_drain_events(b);
+    }
     if (!fused && do_auth_verify)
         bus_process_auth_verify(b);
 
@@ -1417,6 +1491,8 @@ void s5_ble_bus_release_owner(int32_t owner_slot) {
     s5_mutex_lock(&s_bus_lock);
     for (uint32_t i = 0u; i < S5_BLE_BUS_MAX_EPS; ++i) {
         if (b->eps[i].used && (int32_t)b->eps[i].owner_slot == owner_slot) {
+            if (b->eps[i].ep_id == S5_BLE_EP_CAM_STATUS)
+                b->cam_status_valid = 0u;
             b->eps[i].used        = 0u;
             b->eps[i].ep_id       = 0u;
             b->eps[i].active      = 0u;
@@ -1521,6 +1597,8 @@ int s5_ble_bus_unregister_ep(uint8_t ep_id) {
         if ((int32_t)b->eps[idx].owner_slot != owner) {
             rc = S5_NET_ERR_BUSY;
         } else {
+            if (ep_id == S5_BLE_EP_CAM_STATUS)
+                b->cam_status_valid = 0u;
             b->eps[idx].used        = 0u;
             b->eps[idx].ep_id       = 0u;
             b->eps[idx].active      = 0u;
@@ -1599,6 +1677,7 @@ int s5_ble_bus_send(uint8_t ep_id, uint8_t seq, uint8_t flags,
     if (!b) return S5_NET_ERR_DISABLED;
 
     int rc = S5_NET_ERR_DISABLED;
+    int did_revoke = 0;
     s5_mutex_lock(&s_bus_lock);
     int idx = bus_ep_find_locked(b, ep_id);
     if (owner >= 0 && (idx < 0 || (int32_t)b->eps[idx].owner_slot != owner)) {
@@ -1608,13 +1687,20 @@ int s5_ble_bus_send(uint8_t ep_id, uint8_t seq, uint8_t flags,
             s5_gatt_memcpy(b->cam_status_cache, data, 8u);
             b->cam_status_valid = 1u;
         }
-        if (b->bus_active && b->gatt.connected && b->auth.authed)
+        if (b->bus_active && b->gatt.connected && b->auth.authed && !bus_is_authed_locked(b)) {
+            bus_auth_revoke_locked(b);
+            did_revoke = 1;
+            rc = S5_NET_ERR_DISABLED;
+        } else if (b->bus_active && b->gatt.connected && bus_is_authed_locked(b)) {
             rc = s5_gatt_notify(&b->gatt, BUS_CH_STATUS, data, (uint32_t)len);
+        }
     } else {
         rc = S5_NET_ERR_INVAL;
     }
     s5_mutex_unlock(&s_bus_lock);
     bus_flush_outbox(b);
+    if (did_revoke)
+        bus_drain_events(b);
     bus_release_ctx();
     return rc;
 }
@@ -1644,7 +1730,7 @@ int s5_ble_bus_get_link_info(S5BleLinkInfo *out) {
     }
     s5_mutex_lock(&s_bus_lock);
     bus_derive_dev_name_locked(b);
-    out->connected       = (b->gatt.connected && b->auth.authed) ? 1u : 0u;
+    out->connected       = (b->gatt.connected && bus_is_authed_locked(b)) ? 1u : 0u;
     out->advertising     = bst.advertising;
     out->adv_slow        = b->adv_slow;
     out->low_power       = b->lp_ble;
@@ -1669,11 +1755,11 @@ int s5_ble_bus_get_link_info(S5BleLinkInfo *out) {
 }
 
 int s5_ble_bus_set_low_power(int low_power) {
-    S5BleBusCtx *b = bus_acquire_ctx(1);
-    if (!b) return S5_NET_ERR_FULL;
+    S5BleBusCtx *b = bus_acquire_ctx(0);
+    if (!b) return S5_NET_OK;
     s5_mutex_lock(&s_bus_lock);
     b->lp_ble = low_power ? 1u : 0u;
-    if (b->bus_active && b->gatt.connected)
+    if (b->bus_active && b->gatt.connected && bus_is_authed_locked(b))
         bus_req_conn_params_locked(b);
     s5_mutex_unlock(&s_bus_lock);
     bus_flush_outbox(b);

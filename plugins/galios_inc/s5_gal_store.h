@@ -108,6 +108,7 @@ typedef struct {
     uint32_t         meta_lru_clock;
     uint32_t         meta_hits;
     uint32_t         meta_misses;
+    S5GalExifInfo    exif_tmp;         /* Heap-free .bss scratch avoids 388 B stack frame in probe */
 } GalStore;
 
 static inline char gal_st_upper(char c) {
@@ -325,7 +326,7 @@ static int gal_store_file_cb(const S5DirEntry *e, void *ctx) {
 
     char base[16];
     uint32_t bl = n - 4u;
-    if (bl > 15u) bl = 15u;
+    if (bl == 0u || bl > 15u) return 1; /* Skip exFAT >15-char stems instead of truncating/colliding */
     for (uint32_t i = 0u; i < bl; ++i) base[i] = e->name[i];
     base[bl] = '\0';
 
@@ -383,11 +384,24 @@ static int gal_store_file_cb(const S5DirEntry *e, void *ctx) {
     return 1;
 }
 
+static int gal_st_is_fat83_dir(const char *s) {
+    uint32_t n = 0u;
+    if (!s || s[0] == '\0') return 0;
+    while (s[n]) {
+        char c = s[n];
+        int ok = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-');
+        if (!ok || ++n > 8u) return 0;
+    }
+    return 1;
+}
+
 static int gal_store_dcim_dir_cb(const S5DirEntry *e, void *ctx) {
     GalStore *st = (GalStore *)ctx;
     if (!e || !st || e->name[0] == '.') return 1;
     GalSlotCache *sc = &st->slots[st->scan_slot];
     if (e->attr & S5_DIR_ATTR_DIR) {
+        if (!gal_st_is_fat83_dir(e->name)) return 1; /* Matches s5_dir_list() 8-char FAT83 & wire del_dir[9] */
         st->scan_cur_sig = gal_sig_mix_u32(st->scan_cur_sig, 0xD1u);
         for (uint32_t i = 0u; e->name[i]; ++i) {
             st->scan_cur_sig ^= (uint8_t)gal_st_upper(e->name[i]);
@@ -395,7 +409,7 @@ static int gal_store_dcim_dir_cb(const S5DirEntry *e, void *ctx) {
         }
         if (sc->dir_count >= GAL_STORE_MAX_DIRS) return 1;
         uint32_t i = 0u;
-        while (e->name[i] && i < 15u) { sc->dirs[sc->dir_count][i] = e->name[i]; i++; }
+        while (e->name[i] && i < 8u) { sc->dirs[sc->dir_count][i] = e->name[i]; i++; }
         sc->dirs[sc->dir_count][i] = '\0';
         sc->dir_count++;
         return 1;
@@ -999,12 +1013,13 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
     uint32_t scap = GAL_IO_SCRATCH_SZ;
     if (!scratch) return 0u;
 
-    S5GalExifInfo meta;
-    uint8_t *mp = (uint8_t *)&meta;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(meta); ++i) mp[i] = 0u;
-    meta.obj_id = obj_id;
-    meta.orientation = 1u;
-    meta.schema_ver = GAL_EXIF_SCHEMA_VER;
+    S5GalExifInfo *meta_ptr = out_meta ? out_meta : &st->exif_tmp;
+    uint8_t *mp = (uint8_t *)meta_ptr;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(*meta_ptr); ++i) mp[i] = 0u;
+    meta_ptr->obj_id = obj_id;
+    meta_ptr->orientation = 1u;
+    meta_ptr->schema_ver = GAL_EXIF_SCHEMA_VER;
+#define meta (*meta_ptr)
 
     int is_vid   = (it->media_type == GAL_MEDIA_MP4 || it->media_type == GAL_MEDIA_MOV);
     int open_raw = (!is_vid && !it->has_jpg && it->has_raw) ? 1 : 0;
@@ -1061,7 +1076,8 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
                 if (scratch[i] == 0xFFu && scratch[i+1] == 0xD8u && scratch[i+2] == 0xFFu) {
                     uint32_t toff = 0u, tlen = 0u;
                     (void)gal_ex_parse_jpeg(scratch + i, nr - i, &meta, &toff, &tlen);
-                    if (toff > 0u && tlen >= 64u && toff <= nr - i && tlen <= (nr - i) - toff) {
+                    if (toff > 0u && tlen >= 64u && toff <= nr - i && tlen <= (nr - i) - toff &&
+                        scratch[i + toff] == 0xFFu && scratch[i + toff + 1u] == 0xD8u) {
                         gal_store_cache_put_thumb(st, obj_id, scratch + i + toff, tlen);
                         if (out_thumb && tlen <= thumb_cap) {
                             for (uint32_t k = 0u; k < tlen; ++k) out_thumb[k] = scratch[i + toff + k];
@@ -1103,8 +1119,6 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
             if (jfr_len > it->raw_size - jfr_off) jfr_len = 0u;
             meta.preview_off = jfr_off;
             meta.preview_len = jfr_len;
-            if (jfr_len >= 1024u) meta.flags |= GAL_EXIF_F_HAS_PREVIEW;
-
             const uint8_t *jptr = 0;
             uint32_t javail = 0u;
             uint32_t jbase  = jfr_off;
@@ -1117,7 +1131,8 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
                 uint32_t jn = st->api->file_read(fd, scratch, scap);
                 if (jn >= 64u) { jptr = scratch; javail = jn; jbase = jfr_off; }
             }
-            if (jptr && javail >= 64u) {
+            if (jptr && javail >= 64u && jptr[0] == 0xFFu && jptr[1] == 0xD8u) {
+                if (jfr_len >= 1024u) meta.flags |= GAL_EXIF_F_HAS_PREVIEW;
                 uint32_t jtoff = 0u, jtlen = 0u;
                 (void)gal_ex_parse_jpeg(jptr, javail, &meta, &jtoff, &jtlen);
                 if (jtoff > 0u && jtlen >= 64u) {
@@ -1182,7 +1197,8 @@ static uint32_t gal_store_probe_and_thumb_ex(GalStore *st, uint32_t obj_id,
     if (meta.flags & GAL_EXIF_F_HAS_GPS)
         it->flags |= GAL_ITEM_F_HAS_GPS;
     gal_store_cache_put_meta(st, &meta);
-    if (out_meta) *out_meta = meta;
+    if (out_meta && out_meta != &meta) *out_meta = meta;
+#undef meta
     return out_thumb ? thumb_len_out : 1u;
 }
 

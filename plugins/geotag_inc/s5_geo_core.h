@@ -201,7 +201,7 @@ static inline void geo_core_init(GeoCoreState *s) {
  *  <0  : invalid / rejected packet */
 static inline int geo_parse_gps16(const uint8_t *raw, uint32_t len,
                                   uint8_t out_pkt16[16], GeoFix *out_fix) {
-    if (!raw || !out_pkt16 || len < 16u) return -1;
+    if (!raw || !out_pkt16 || len != 16u) return -1;
 
     uint8_t status = raw[14];
     if (status == 0x56u) /* 'V' = explicit clear fix */
@@ -256,7 +256,7 @@ static inline int geo_valid_ymdhms(uint32_t y, uint32_t mo, uint32_t d,
 
 static inline int geo_parse_time10(const uint8_t *raw, uint32_t len,
                                    GeoClkDt12 *out_dt, int16_t *out_tz_min, uint8_t *out_dst) {
-    if (!raw || !out_dt || !out_tz_min || !out_dst || len < 10u) return -1;
+    if (!raw || !out_dt || !out_tz_min || !out_dst || len != 10u) return -1;
     uint16_t y   = s5_rd_u16le(raw + 0u);
     uint8_t  mo  = raw[2];
     uint8_t  d   = raw[3];
@@ -446,7 +446,9 @@ static inline void geo_fw_clk_apply_utc(const GeoClkDt12 *dt, int16_t tz_min, ui
     typedef void    (*void_fn)(void);
 
     uint8_t area = ((tz_to_area_fn)(uintptr_t)(GEO_VA_CLK_TZ_TO_AREA | 1u))(tz_min);
-    if (area > 39u) area = 39u;
+    /* Fail-closed: never overwrite user Home Area (eep_ow_a) with a clamped invalid value.
+     * Writing valid 0..39 to 0x062B08FE (eep_ow_a) is By Design, matching stock clock sync. */
+    if (area > 39u) return;
 
     *(volatile uint8_t *)(uintptr_t)GEO_VA_CLK_HOME_AREA_RAM = area;
     *(volatile uint8_t *)(uintptr_t)GEO_VA_CLK_HOME_AREA_EEP = area;

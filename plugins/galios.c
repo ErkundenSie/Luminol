@@ -172,6 +172,7 @@ typedef struct {
     int32_t  conn_id;
     int32_t  disc_udp_id;
     int32_t  budp_id;
+    int32_t  draining_budp_id;
     uint16_t budp_port;
     uint16_t client_budp_port;
     uint32_t peer_ip_be;
@@ -268,6 +269,7 @@ typedef struct {
     uint8_t  standby_owned;
     uint8_t  pad_p0[2];
     uint8_t  meta_wire[GAL_EXIF_WIRE_SZ];
+    S5GalExifInfo exif_scratch;
 
     GalStream strm;
 } GalServer;
@@ -334,36 +336,101 @@ static uint32_t gal_append_ipv4(char *dst, uint32_t pos, uint32_t cap, uint32_t 
     return pos;
 }
 
-/* Generate (and persist in KV) a unique per-camera SSID suffix + 10-char WPA2/3 PSK. */
+static uint64_t gal_splitmix64(uint64_t *x) {
+    uint64_t z = (*x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/* Generate (and persist in KV) a unique per-camera SSID suffix + independent 10-char WPA2/3 PSK.
+ * SSID and PSK are derived with separate domain-separated SHA-256 digests so observing the
+ * plaintext SSID reveals 0 bits of the PSK. */
 static void gal_ensure_ap_creds(void) {
     if (s_srv.ap_creds_ready) return;
-    int32_t seed_i32 = 0;
-    uint32_t seed = 0u;
-    if (s_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_get_i32 &&
-        s_api->kv_get_i32(s_kv, "ap_seed", &seed_i32) == 0 && seed_i32 != 0) {
-        seed = (uint32_t)seed_i32;
-    } else {
-        seed = gal_now_ms() ^ ((uint32_t)(uintptr_t)&s_srv * 2654435761u) ^ 0xA51F7C3Du;
-        if (seed == 0u) seed = 0x5EED1234u;
-        if (s_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_set_i32)
-            (void)s_api->kv_set_i32(s_kv, "ap_seed", (int32_t)seed);
+    uint8_t secret[32];
+    uint32_t got_len = 0u;
+    int have_secret = 0;
+    if (s_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_get_blob &&
+        s_api->kv_get_blob(s_kv, "ap_sec", secret, (uint32_t)sizeof(secret), &got_len) == 0 &&
+        got_len == (uint32_t)sizeof(secret)) {
+        have_secret = 1;
+    }
+    if (!have_secret) {
+        uint8_t mix[96];
+        memset(mix, 0, sizeof(mix));
+        uint32_t tick = gal_now_ms();
+        uint32_t addr = (uint32_t)(uintptr_t)&s_srv;
+        gal_wr_u32le(mix + 0u, tick);
+        gal_wr_u32le(mix + 4u, addr);
+        gal_wr_u32le(mix + 8u, 0xA51F7C3Du);
+#ifndef S5_HOST_TEST
+        const volatile uint8_t *shm = (const volatile uint8_t *)(uintptr_t)S5_NET_SHM_PHYS_ADDR;
+        const volatile S5NetShmHdr *hdr = (const volatile S5NetShmHdr *)shm;
+        if (hdr->magic == S5_NET_SHM_MAGIC) {
+            for (uint32_t tries = 0u; tries < 3u; ++tries) {
+                s5_dmb_sy();
+                uint32_t s1 = hdr->entropy_seq;
+                if (s1 == 0u) break;
+                if ((s1 & 1u) != 0u) continue;
+                s5_dmb_sy();
+                for (uint32_t i = 0u; i < 32u; ++i) mix[16u + i] = hdr->entropy[i];
+                s5_dmb_sy();
+                if (hdr->entropy_seq == s1) break;
+                memset(mix + 16u, 0, 32u);
+            }
+        }
+        const volatile uint8_t *eep = (const volatile uint8_t *)(uintptr_t)0x062E0000u;
+        for (uint32_t i = 0u; i < 32u; ++i) mix[48u + i] = eep[i];
+#else
+        for (uint32_t i = 0u; i < 32u; ++i) mix[16u + i] = (uint8_t)(0x5Au + i * 17u + tick);
+#endif
+        if (s_api && s_api->fw_sha256) {
+            s_api->fw_sha256(mix, (uint32_t)sizeof(mix), secret);
+        } else {
+            uint64_t sm = ((uint64_t)tick << 32) ^ (uint64_t)addr ^ 0xA51F7C3D9E3779B9ULL;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint64_t r = gal_splitmix64(&sm);
+                for (uint32_t b = 0u; b < 8u; ++b) secret[i * 8u + b] = (uint8_t)(r >> (b * 8u));
+            }
+        }
+        if (s_kv != S5_KV_INVALID_HANDLE && s_api && s_api->kv_set_blob)
+            (void)s_api->kv_set_blob(s_kv, "ap_sec", secret, (uint32_t)sizeof(secret));
     }
 
     static const char k_hex[17] = "0123456789ABCDEF";
     static const char k_psk[33] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    uint32_t x = seed;
+    uint8_t ssid_in[44], psk_in[44], ssid_h[32], psk_h[32];
+    static const uint8_t k_dom_s[12] = "GAL-SSID-V2";
+    static const uint8_t k_dom_p[12] = "GAL-PSK--V2";
+    memcpy(ssid_in, k_dom_s, 12u); memcpy(ssid_in + 12u, secret, 32u);
+    memcpy(psk_in,  k_dom_p, 12u); memcpy(psk_in  + 12u, secret, 32u);
+    if (s_api && s_api->fw_sha256) {
+        s_api->fw_sha256(ssid_in, (uint32_t)sizeof(ssid_in), ssid_h);
+        s_api->fw_sha256(psk_in,  (uint32_t)sizeof(psk_in),  psk_h);
+    } else {
+        uint64_t s1 = 0x1122334455667788ULL, s2 = 0x99AABBCCDDEEFF00ULL;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            s1 ^= (uint64_t)secret[i] << ((i & 7u) * 8u);
+            s2 ^= (uint64_t)secret[31u - i] << ((i & 7u) * 8u);
+        }
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint64_t r1 = gal_splitmix64(&s1), r2 = gal_splitmix64(&s2);
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                ssid_h[i * 8u + b] = (uint8_t)(r1 >> (b * 8u));
+                psk_h[i * 8u + b]  = (uint8_t)(r2 >> (b * 8u));
+            }
+        }
+    }
+
     uint32_t pos = 0u;
     s5_str_append(s_srv.ap_ssid, &pos, sizeof(s_srv.ap_ssid), "Luminol-S5-");
-    for (uint32_t i = 0u; i < 4u && pos + 1u < sizeof(s_srv.ap_ssid); ++i) {
-        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-        s_srv.ap_ssid[pos++] = k_hex[x & 15u];
-    }
+    for (uint32_t i = 0u; i < 4u && pos + 1u < sizeof(s_srv.ap_ssid); ++i)
+        s_srv.ap_ssid[pos++] = k_hex[ssid_h[i] & 15u];
     s_srv.ap_ssid[pos] = '\0';
 
-    for (uint32_t i = 0u; i < 10u; ++i) {
-        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-        s_srv.ap_psk[i] = k_psk[x & 31u];
-    }
+    for (uint32_t i = 0u; i < 10u; ++i)
+        s_srv.ap_psk[i] = k_psk[psk_h[i] & 31u];
     s_srv.ap_psk[10] = '\0';
     s_srv.ap_creds_ready = 1u;
 }
@@ -603,6 +670,11 @@ static void gal_preread_job(void *ctx) {
         st->file_rem     -= nr;
     }
     if (nr == 0u || st->file_rem == 0u) {
+        if (nr == 0u && st->mode != GAL_STREAM_CHUNK0_LOAD &&
+            st->filled[slot] < st->target_len[slot]) {
+            /* Mid-chunk SD I/O error or unexpected EOF: never deliver silently truncated data! */
+            st->filled[slot] = 0u;
+        }
         st->file_eof = 1u;
         gal_stream_close_fd(st);
     }
@@ -761,6 +833,17 @@ static void gal_stream_submit_current(void) {
 
 static void on_budp_ev(void *ctx, int32_t bid, uint32_t ev, const S5NetBudpDone *done) {
     (void)ctx;
+    if (bid == s_srv.draining_budp_id && bid >= 0) {
+        if (ev == S5_NET_EV_BUDP_TX_DONE || ev == S5_NET_EV_BUDP_CLOSED) {
+            s_srv.strm.tx_busy     = 0u;
+            s_srv.draining_budp_id = -1;
+            if (!gal_load_u8(&s_running) && s_api && s_api->heap_free) {
+                if (s_srv.strm.tx_buf[0]) { s_api->heap_free(s_srv.strm.tx_buf[0]); s_srv.strm.tx_buf[0] = 0; }
+                if (s_srv.strm.tx_buf[1]) { s_api->heap_free(s_srv.strm.tx_buf[1]); s_srv.strm.tx_buf[1] = 0; }
+            }
+        }
+        return;
+    }
     if (bid != s_srv.budp_id) return;
     if (ev == S5_NET_EV_BUDP_OPENED) {
         s_srv.budp_opened = 1u;
@@ -869,7 +952,9 @@ static void gal_scan_job(void *ctx) {
             }
             s_store.scan_in_prog = 0u;
             s_srv.scan_active = 0u;
-            gal_finish_async_scan();
+            if (s_srv.scan_wait_kind == GAL_SCAN_WAIT_HELLO || s_srv.scan_wait_kind == GAL_SCAN_WAIT_LIST)
+                gal_send_err(s_srv.scan_req_id, GAL_ST_ERR_BUSY);
+            s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
             return;
         }
     }
@@ -885,7 +970,9 @@ static void gal_scan_job(void *ctx) {
             }
             s_store.scan_in_prog = 0u;
             s_srv.scan_active = 0u;
-            gal_finish_async_scan();
+            if (s_srv.scan_wait_kind == GAL_SCAN_WAIT_HELLO || s_srv.scan_wait_kind == GAL_SCAN_WAIT_LIST)
+                gal_send_err(s_srv.scan_req_id, GAL_ST_ERR_BUSY);
+            s_srv.scan_wait_kind = GAL_SCAN_WAIT_NONE;
             return;
         }
     }
@@ -1164,9 +1251,14 @@ static void gal_handle_hello(uint16_t req_id, const uint8_t *p, uint32_t plen) {
 
     if (need_mask != 0u) {
         if (s_srv.scan_active) {
-            s_srv.scan_slot_mask |= need_mask;
-            s_srv.scan_wait_kind  = GAL_SCAN_WAIT_HELLO;
-            s_srv.scan_req_id     = req_id;
+            uint8_t cur_bit = s_store.scan_in_prog ? (uint8_t)(1u << s_store.scan_slot) : 0u;
+            s_srv.scan_slot_mask |= (uint8_t)(need_mask & (uint8_t)~cur_bit);
+            if (s_srv.scan_wait_kind == GAL_SCAN_WAIT_NONE) {
+                s_srv.scan_wait_kind = GAL_SCAN_WAIT_HELLO;
+                s_srv.scan_req_id    = req_id;
+            } else {
+                gal_send_err(req_id, GAL_ST_ERR_BUSY);
+            }
             return;
         }
         if (gal_start_async_scan(need_mask, 0, GAL_SCAN_WAIT_HELLO, req_id, 0u, 0u, 0u) == 0)
@@ -1252,6 +1344,7 @@ static void gal_handle_list(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     /* Request (8 B): [u8 slot][u8 force_rescan][u16 limit][u32 start_idx] */
     if (plen < 8u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
     uint8_t  slot  = p[0];
+    if (slot > GAL_SLOT_ALL) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
     uint8_t  force = p[1];
     uint16_t limit = gal_rd_u16le(p + 2u);
     uint32_t start = gal_rd_u32le(p + 4u);
@@ -1318,12 +1411,11 @@ static void gal_handle_meta(uint16_t req_id, const uint8_t *p, uint32_t plen) {
     if (plen < 4u) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
     if (s_srv.scan_active || s_srv.del_active) { gal_send_err(req_id, GAL_ST_ERR_BUSY); return; }
     uint32_t oid = gal_rd_u32le(p);
-    S5GalExifInfo info;
-    if (gal_store_probe_and_thumb(&s_store, oid, &info, 0, 0u) == 0u) {
+    if (gal_store_probe_and_thumb(&s_store, oid, &s_srv.exif_scratch, 0, 0u) == 0u) {
         gal_send_err(req_id, GAL_ST_ERR_NOT_FOUND);
         return;
     }
-    gal_encode_exif(s_srv.meta_wire, &info);
+    gal_encode_exif(s_srv.meta_wire, &s_srv.exif_scratch);
     (void)gal_tcp_queue_frame(GAL_RSP_META, 0u, req_id, s_srv.meta_wire, sizeof(s_srv.meta_wire));
 }
 
@@ -1376,6 +1468,7 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
     }
     uint32_t oid  = gal_rd_u32le(p);
     uint8_t  kind = p[4];
+    if (kind > GAL_ASSET_FULL_RAW) { gal_send_err(req_id, GAL_ST_ERR_INVAL); return; }
     GalItem *it = gal_store_find_noscan(&s_store, oid);
     if (!it) { gal_send_err(req_id, GAL_ST_ERR_NOT_FOUND); return; }
 
@@ -1407,12 +1500,11 @@ static void gal_handle_get_asset(uint16_t req_id, const uint8_t *p, uint32_t ple
             want_raw = 0;
             total_sz = it->jpg_size;
         } else if (it->has_raw) {
-            S5GalExifInfo info;
-            if (gal_store_probe_and_thumb(&s_store, oid, &info, 0, 0u) &&
-                (info.flags & GAL_EXIF_F_HAS_PREVIEW) && info.preview_len >= 1024u) {
+            if (gal_store_probe_and_thumb(&s_store, oid, &s_srv.exif_scratch, 0, 0u) &&
+                (s_srv.exif_scratch.flags & GAL_EXIF_F_HAS_PREVIEW) && s_srv.exif_scratch.preview_len >= 1024u) {
                 want_raw  = 1;
-                start_off = info.preview_off;
-                total_sz  = info.preview_len;
+                start_off = s_srv.exif_scratch.preview_off;
+                total_sz  = s_srv.exif_scratch.preview_len;
             } else if (allow_thumb_fallback) {
                 gal_emit_thumb_asset(req_id, oid);
                 return;
@@ -1507,6 +1599,8 @@ static void gal_handle_cancel(uint16_t req_id) {
     /* Advance transfer IDs past any late in-flight cancel-SACK window (never wraps to 0). */
     for (uint32_t g = 0u; g < 4u; ++g)
         (void)gal_next_xfer_id();
+    st->done_status  = GAL_ST_OK;
+    st->done_pending = 0u;
     if (st->tx_busy) {
         /* CPU3 BUDP TX is in flight; close fd and await TX_DONE (iOS sends instant cancel-SACK) */
         st->preread_gen++;
@@ -1888,23 +1982,15 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
     memset(&ns, 0, sizeof(ns));
     int has_ns = (s_api->net_get_status && s_api->net_get_status(&ns) == 0) ? 1 : 0;
 
-    /* P1-3: If s5_net unexpectedly went down (s5netd crash/abort), clear stale handles & refcount */
+    /* P1-3: If s5_net unexpectedly went down (s5netd crash/abort), stop service & free ~3.85 MiB heap */
     if (has_ns && !ns.enabled) {
-        s_srv.net_ref_held  = 0u;
-        s_srv.listener_id   = -1;
-        s_srv.disc_udp_id   = -1;
-        s_srv.budp_id       = -1;
-        s_srv.budp_opened   = 0u;
-        s_srv.budp_port     = 0u;
-        s_srv.perf_boosted  = 0u;
-        s_srv.ap_started    = 0u;
-        s_srv.ap_channel    = 0u;
-        s_srv.ap_start_ms   = 0u;
-        s_srv.ap_seen_up    = 0u;
-        s_srv.ap_down_ticks = 0u;
-        s_ap_en             = 0;
+        s_srv.net_ref_held = 0u;
+        s_srv.ap_started   = 0u;
+        s_srv.perf_boosted = 0u;
         gal_drop_client(0);
-        gal_stream_reset(1);
+        gal_stop_service();
+        s_enable = 0;
+        gal_ui_invalidate();
         return;
     }
 
@@ -2012,6 +2098,7 @@ static void gal_timer_cb(void *ctx, uint32_t now_ms) {
 
 static int gal_start_service(int from_ui) {
     if (gal_load_u8(&s_running)) return 0;
+    if (s_srv.strm.tx_busy) return S5_NET_ERR_BUSY; /* Never reuse DMA slabs while late TX drains */
     if (!s_api || !s_api->net_set_enabled) return -1;
 
     int nrc = s_api->net_set_enabled(1);
@@ -2140,8 +2227,14 @@ static void gal_stop_service(void) {
             (void)s_api->net_tcp_unlisten(s_srv.listener_id);
         if (s_srv.disc_udp_id >= 0 && s_api->net_udp_close)
             (void)s_api->net_udp_close(s_srv.disc_udp_id);
-        if (s_srv.budp_id >= 0 && s_api->net_budp_close)
-            (void)s_api->net_budp_close(s_srv.budp_id);
+        if (s_srv.budp_id >= 0 && s_api->net_budp_close) {
+            int brc = s_api->net_budp_close(s_srv.budp_id);
+            if (brc == S5_NET_ERR_NOT_FOUND || brc == S5_NET_ERR_DISABLED) {
+                /* Core already detached/drained BUDP slot (e.g. plugin_unload): skip 500 ms wait */
+                budp_dma_active    = 0u;
+                s_srv.strm.tx_busy = 0u;
+            }
+        }
 
         /* P0-2: Drain in-flight CPU3 BUDP DMA before freeing tx_buf[0/1] so /proc/s5_dma cannot UAF! */
         if (budp_dma_active && s_api->net_is_enabled && s_api->net_is_enabled()) {
@@ -2154,6 +2247,10 @@ static void gal_stop_service(void) {
                 else break;
             }
         }
+        if (s_srv.strm.tx_busy && s_srv.budp_id >= 0)
+            s_srv.draining_budp_id = s_srv.budp_id;
+        else
+            s_srv.draining_budp_id = -1;
 
         if (s_srv.ap_started)
             (void)gal_apply_ap_ch(0, 0u, 0); /* MODE_STOP teardown clears perf + SDIO HS on CPU3 too */
@@ -2165,6 +2262,15 @@ static void gal_stop_service(void) {
         s_srv.standby_owned = 0u;
         if (s_srv.net_ref_held && s_api->net_set_enabled)
             (void)s_api->net_set_enabled(0);
+        if (s_srv.strm.tx_busy && s_api->net_get_status) {
+            S5NetStatus ns;
+            memset(&ns, 0, sizeof(ns));
+            if (s_api->net_get_status(&ns) == 0 && !ns.enabled && !ns.linux_ready) {
+                /* s5_net fully stopped CPU3 & wiped budps[] without emitting TX_DONE */
+                s_srv.strm.tx_busy     = 0u;
+                s_srv.draining_budp_id = -1;
+            }
+        }
     }
 
     gal_clear_runtime_handles();
@@ -2191,7 +2297,7 @@ static void gal_deferred_autostart(void *ctx) {
  * Luminol Camera UI Callbacks
  * ============================================================================ */
 
-static int32_t ui_get_en(void *ctx)   { (void)ctx; return s_enable; }
+static int32_t ui_get_en(void *ctx)   { (void)ctx; return gal_load_u8(&s_running) ? 1 : s_enable; }
 static int32_t ui_get_perf(void *ctx) { (void)ctx; return s_auto_perf; }
 static int32_t ui_get_ap(void *ctx)   { (void)ctx; return s_ap_en; }
 
@@ -2373,6 +2479,7 @@ static int gal_svc_remote_stop(uint8_t stop_service) {
     s_ap_en = 0;
     (void)gal_apply_ap_ch(0, 0u, 0);
     if (stop_service && gal_load_u8(&s_running)) {
+        s_enable = 0;
         gal_stop_service();
         if (s_api && s_api->ui_toast) s_api->ui_toast("gal.toast.off", 1500u);
     }
@@ -2524,8 +2631,9 @@ static int gal_on_register(const S5PluginCtx *ctx) {
     s_srv.listener_id    = -1;
     s_srv.conn_id        = -1;
     s_srv.disc_udp_id    = -1;
-    s_srv.budp_id        = -1;
-    s_srv.ap_req_channel = 36u;
+    s_srv.budp_id          = -1;
+    s_srv.draining_budp_id = -1;
+    s_srv.ap_req_channel   = 36u;
 
     if (ctx->register_service)
         (void)ctx->register_service(S5_SVC_GALIOS, S5_GALIOS_SVC_VER, &s_galios_svc);

@@ -341,6 +341,7 @@ static void core_hook_power_off(void) {
         s5_pwr_shutdown_poweroff();
         s5_hook_remove_all_poweroff();
         s5_kv_shutdown_poweroff();
+        s5_fs_dma_shutdown();
         s5_heap_shutdown_poweroff();
         s_hk_power_off  = S5_HOOK_INVALID_ID;
         s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -395,6 +396,7 @@ int core_shutdown(void) {
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_log_shutdown();
+    s5_fs_dma_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -428,6 +430,7 @@ static void core_cold_reboot(void) {
     s5_hook_remove_all();
     s5_kv_shutdown();
     s5_log_shutdown();
+    s5_fs_dma_shutdown();
     s5_heap_shutdown();
     s_hk_power_off  = S5_HOOK_INVALID_ID;
     s_hk_pre_poff_a = S5_HOOK_INVALID_ID;
@@ -549,6 +552,7 @@ int s5_devkit_main(volatile S5BootstrapEnv *env) {
 
     s5_hook_init();
     s5_heap_init();
+    s5_fs_dma_init();
     s5_ui_init();
     uint32_t t_kv0 = s5_sys_tick_ms();
     s5_kv_init(env->drive_idx);

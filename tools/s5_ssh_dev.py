@@ -134,7 +134,7 @@ def pack_frame(ftype: int, payload: bytes = b"") -> bytes:
 class S5WireClient:
     """Zero-dependency direct TCP client for LumiMod DC-S5 Wire v2.0."""
 
-    def __init__(self, host: str, port: int = 2222, password: str = "lumixs5", timeout: float = 30.0) -> None:
+    def __init__(self, host: str, port: int = 2222, password: str = "", timeout: float = 30.0) -> None:
         self.host = host
         self.port = port
         self.password = password
@@ -687,7 +687,9 @@ def _load_symbol_table() -> dict:
     if reg_path.is_file():
         try:
             reg = json.loads(reg_path.read_text(encoding="utf-8"))
-            for fn in reg.get("functions", []):
+            for fn in reg.get("symbols", []):
+                if fn.get("kind") != "func":
+                    continue
                 addr_s = fn.get("addr")
                 name = fn.get("name")
                 if addr_s and name:
@@ -764,14 +766,14 @@ def _sym_for_pc(pc: int, sym_tbl: dict, try_callsite: bool = False) -> str:
 
     func_addrs = sym_tbl["func_addrs"]
     funcs = sym_tbl["funcs"]
-    for a in cands[:2]:
+    for a in cands:
         idx = bisect.bisect_right(func_addrs, a) - 1
         if idx >= 0:
             fa, fn = funcs[idx]
             delta = a - fa
             if 0 < delta <= 0x2000:
                 return f"{fn}+0x{delta:X}"
-    for a in cands[:1]:
+    for a in cands:
         for lo, hi, rname in sym_tbl["redlines"]:
             if lo <= a < hi:
                 return rname
@@ -924,7 +926,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="LumiMod DC-S5 Direct Wire v2.0 Rapid Remote Debug CLI")
     ap.add_argument("--host", default=os.environ.get("S5_SSH_HOST", ""), help="Camera Wi-Fi IP (e.g. 192.168.54.1, or env S5_SSH_HOST)")
     ap.add_argument("--port", type=int, default=2222, help="Direct wire port (default: 2222)")
-    ap.add_argument("--password", default=os.environ.get("S5_SSH_PASS", "lumixs5"), help="Auth token (default: lumixs5 or env S5_SSH_PASS)")
+    ap.add_argument("--password", default=os.environ.get("S5_SSH_PASS", ""), help="6-char Hardware Pairing Key (Network -> Security) or A:\\SSH.CFG pass (or env S5_SSH_PASS)")
 
     sub = ap.add_subparsers(dest="sub", required=True)
 

@@ -288,6 +288,8 @@ void        s5_service_release_consumer(int32_t consumer_slot);
 int         s5_service_register(uint32_t fourcc, uint32_t version, const void *vtable);
 int         s5_service_unregister(uint32_t fourcc);
 const void *s5_service_query(uint32_t fourcc, uint32_t min_version);
+const void *s5_service_acquire(uint32_t fourcc, uint32_t min_version);
+void        s5_service_release(uint32_t fourcc);
 uint32_t    s5_service_count(void);
 
 #endif /* S5_SERVICE_ABI_H */
