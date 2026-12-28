@@ -278,6 +278,9 @@ static uint32_t s_mock_fpos = 0u;
 static uint32_t s_mock_tick_ms = 1000u;
 static int      s_mock_oom_after = -1;
 static int      s_mock_alloc_cnt = 0;
+static void    *s_mock_live_ptrs[64];
+static int      s_mock_live_cnt = 0;
+static int      s_mock_free_cnt = 0;
 static int      s_mock_file_close_cnt = 0;
 static int      s_mock_sched_del_cnt = 0;
 static int      s_mock_net_enabled = 0;
@@ -319,7 +322,9 @@ static void mock_reset_all(void) {
     s_mock_fpos = 0u;
     s_mock_tick_ms = 1000u;
     s_mock_oom_after = -1;
+    assert(s_mock_live_cnt == 0);
     s_mock_alloc_cnt = 0;
+    s_mock_free_cnt = 0;
     s_mock_file_close_cnt = 0;
     s_mock_sched_del_cnt = 0;
     s_mock_net_enabled = 0;
@@ -349,10 +354,30 @@ static void mock_reset_all(void) {
 static void *mock_alloc(uint32_t sz, uint32_t align) {
     (void)align;
     if (s_mock_oom_after >= 0 && s_mock_alloc_cnt >= s_mock_oom_after) return NULL;
-    s_mock_alloc_cnt++;
-    return calloc(1, sz);
+    void *p = calloc(1, sz);
+    if (p) {
+        assert(s_mock_live_cnt < 64);
+        s_mock_live_ptrs[s_mock_live_cnt++] = p;
+        s_mock_alloc_cnt++;
+    }
+    return p;
 }
-static void mock_free(void *p) { free(p); }
+static void mock_free(void *p) {
+    if (!p) return;
+    int found = -1;
+    for (int i = 0; i < s_mock_live_cnt; ++i) {
+        if (s_mock_live_ptrs[i] == p) { found = i; break; }
+    }
+    assert(found >= 0);
+    s_mock_live_ptrs[found] = s_mock_live_ptrs[--s_mock_live_cnt];
+    s_mock_free_cnt++;
+    free(p);
+}
+static void mock_power_off_reclaim_heap(void) {
+    /* Simulate camera DRAM power-off / reboot reclaiming all physical RAM after S5_DEINIT_POWER_OFF */
+    for (int i = 0; i < s_mock_live_cnt; ++i) free(s_mock_live_ptrs[i]);
+    s_mock_live_cnt = 0;
+}
 static uint32_t mock_tick_ms(void) { return s_mock_tick_ms; }
 static void mock_yield_ms(uint32_t ms) { s_mock_tick_ms += ms; }
 
@@ -718,10 +743,15 @@ static void test_plugin_runtime_and_security(void) {
     s_srv.strm.fd_open = 1u;
     int close_before = s_mock_file_close_cnt;
     int del_before   = s_mock_sched_del_cnt;
+    int free_before  = s_mock_free_cnt;
     gal_on_deinit(0, S5_DEINIT_POWER_OFF);
     assert(s_mock_file_close_cnt == close_before);
     assert(s_mock_sched_del_cnt == del_before);
+    assert(s_mock_free_cnt == free_before);
+    assert(s_mock_live_cnt > 0);
     assert(s_srv.strm.fd_open == 0u && s_timer == S5_SCHED_INVALID_HANDLE);
+    mock_power_off_reclaim_heap();
+    assert(s_mock_live_cnt == 0);
 
     printf("[PASS] 3. Full galios.c runtime: OOM rollback, AP creds, sliced scan, BUDP DMA drain & P0-1 POWER_OFF\n");
 }
@@ -1319,6 +1349,7 @@ int main(void) {
     test_galios_wifi_and_client_recovery();
     test_galios_standby();
     test_galios_cancel_xfer_gap();
+    assert(s_mock_live_cnt == 0);
     printf("ALL GALIOS HOST TESTS PASSED!\n");
     return 0;
 }
