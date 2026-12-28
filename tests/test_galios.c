@@ -152,6 +152,14 @@ static uint32_t build_test_jpeg(uint8_t *buf, uint32_t cap, char lat_ref, char l
     return pos;
 }
 
+static uint8_t *find_bytes(uint8_t *hay, size_t hlen, const void *needle, size_t nlen) {
+    if (nlen == 0u || hlen < nlen) return NULL;
+    for (size_t i = 0u; i <= hlen - nlen; ++i) {
+        if (memcmp(hay + i, needle, nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+
 static void test_proto_and_exif(void) {
     uint8_t hdr[GAL_FRAME_HDR_SZ];
     gal_encode_hdr(hdr, GAL_CMD_GET_ASSET, 0x03u, 0x1234u, 0x0008u);
@@ -209,7 +217,7 @@ static void test_proto_and_exif(void) {
     assert(ex.lat_1e7 == -356762000 && ex.lon_1e7 == -1396503000 && ex.alt_cm == -4250);
 
     /* Corrupt GPSDateStamp to 2 bytes "2" and verify no UB & year remains 0 */
-    uint8_t *pdate = (uint8_t *)memmem(jpg, jlen_sw, "2026:12:23\0", 11);
+    uint8_t *pdate = find_bytes(jpg, jlen_sw, "2026:12:23\0", 11u);
     assert(pdate != NULL);
     pdate[0] = '2'; pdate[1] = '\0';
     memset(&ex, 0, sizeof(ex));
