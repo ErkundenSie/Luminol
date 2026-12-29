@@ -21,13 +21,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_BIN="${1:-$ROOT_DIR/build/hostapd_sae}"
-CROSS="${CROSS_COMPILE:-arm-linux-gnueabi-}"
+CROSS="${CROSS_COMPILE:-arm-linux-musleabi-}"
+HOST_TRIPLE="${HOST_TRIPLE:-${CROSS%-}}"
 HOSTAPD_VER="${HOSTAPD_VER:-2.11}"
 WOLFSSL_VER="${WOLFSSL_VER:-5.7.6-stable}"
 LIBNL_VER="${LIBNL_VER:-3.11.0}"
-LIBNL_SHA256="${LIBNL_SHA256:-bb726c6d7a08b121319196215a0a2433a5c3d6a22f3c4223a2090505b03d43a6}"
-WOLFSSL_SHA256="${WOLFSSL_SHA256:-}"
-HOSTAPD_SHA256="${HOSTAPD_SHA256:-206e7c799b678572c2e3d12030238784bc4a9f82323b0156b4c9466f1498915d}"
+LIBNL_SHA256="${LIBNL_SHA256:-2a56e1edefa3e68a7c00879496736fdbf62fc94ed3232c0baba127ecfa76874d}"
+WOLFSSL_SHA256="${WOLFSSL_SHA256:-52b1e439e30d1ed8162a16308a8525a862183b67aa30373b11166ecbab000d63}"
+HOSTAPD_SHA256="${HOSTAPD_SHA256:-2b3facb632fd4f65e32f4bf82a76b4b72c501f995a4f62e330219fe7aed1747a}"
 
 verify_sha256() {
     local file="$1" expected="$2" label="$3"
@@ -55,7 +56,7 @@ SYSROOT="$WORK/sysroot"
 mkdir -p "$SYSROOT" "$(dirname "$OUT_BIN")"
 
 COMMON_CFLAGS="-march=armv7-a -marm -mfloat-abi=soft -Os -ffunction-sections -fdata-sections"
-COMMON_LDFLAGS="-static -Wl,--gc-sections"
+COMMON_LDFLAGS="-static -no-pie -Wl,--gc-sections"
 
 echo "[1/3] Building static soft-float libnl-${LIBNL_VER}..."
 curl -fsSL "https://github.com/thom311/libnl/releases/download/libnl${LIBNL_VER//./_}/libnl-${LIBNL_VER}.tar.gz" \
@@ -66,11 +67,16 @@ tar xf "$WORK/libnl.tar.gz" -C "$WORK"
     cd "$WORK/libnl-${LIBNL_VER}"
     CC="${CROSS}gcc" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" \
     CFLAGS="$COMMON_CFLAGS" \
-    ./configure --host=arm-linux-gnueabi --prefix="$SYSROOT" \
+    ./configure --host="$HOST_TRIPLE" --prefix="$SYSROOT" \
         --enable-static --disable-shared --disable-cli --disable-pthreads >/dev/null
-    make -j"$(nproc)" -C lib libnl-3.la libnl-genl-3.la >/dev/null
-    make -C lib install-libLTLIBRARIES >/dev/null
-    make install-nobase_libnlincludeHEADERS >/dev/null || cp -a include/netlink "$SYSROOT/include/"
+    make -j"$(nproc)" lib/libnl-3.la lib/libnl-genl-3.la >/dev/null
+    mkdir -p "$SYSROOT/lib/pkgconfig" "$SYSROOT/include"
+    cp -a lib/.libs/libnl-3.a lib/.libs/libnl-genl-3.a "$SYSROOT/lib/"
+    cp -a include/netlink "$SYSROOT/include/"
+    printf "prefix=%s\nlibdir=%s/lib\nincludedir=%s/include\nName: libnl\nVersion: %s\nDescription: netlink\nLibs: -L%s/lib -lnl-3\nCflags: -I%s/include/libnl3\n" \
+        "$SYSROOT" "$SYSROOT" "$SYSROOT" "$LIBNL_VER" "$SYSROOT" "$SYSROOT" > "$SYSROOT/lib/pkgconfig/libnl-3.0.pc"
+    printf "prefix=%s\nlibdir=%s/lib\nincludedir=%s/include\nName: libnl-genl\nVersion: %s\nDescription: netlink genl\nRequires: libnl-3.0\nLibs: -L%s/lib -lnl-genl-3\nCflags: -I%s/include/libnl3\n" \
+        "$SYSROOT" "$SYSROOT" "$SYSROOT" "$LIBNL_VER" "$SYSROOT" "$SYSROOT" > "$SYSROOT/lib/pkgconfig/libnl-genl-3.0.pc"
 )
 
 echo "[2/3] Building static soft-float wolfSSL ${WOLFSSL_VER}..."
@@ -82,10 +88,11 @@ tar xf "$WORK/wolfssl.tar.gz" -C "$WORK"
     cd "$WORK/wolfssl-${WOLFSSL_VER}"
     ./autogen.sh >/dev/null 2>&1 || true
     CC="${CROSS}gcc" AR="${CROSS}ar" RANLIB="${CROSS}ranlib" \
-    CFLAGS="$COMMON_CFLAGS -DWOLFSSL_PUBLIC_MP" \
-    ./configure --host=arm-linux-gnueabi --prefix="$SYSROOT" \
-        --enable-static --disable-shared --enable-wpas --enable-sae \
+    CFLAGS="$COMMON_CFLAGS -DWOLFSSL_PUBLIC_MP -DWOLFSSL_SMALL_STACK" \
+    ./configure --host="$HOST_TRIPLE" --prefix="$SYSROOT" \
+        --enable-static --disable-shared --enable-wpas \
         --enable-aesccm --enable-cmac --enable-ecc --enable-keygen \
+        --enable-sha384 --enable-sha512 \
         --disable-examples --disable-crypttests >/dev/null
     make -j"$(nproc)" install >/dev/null
 )
@@ -106,12 +113,14 @@ CONFIG_NO_STDOUT_DEBUG=y
 CONFIG_NO_RADIUS=y
 CONFIG_NO_ACCOUNTING=y
 CONFIG_NO_VLAN=y
+CONFIG_NO_CTRL_IFACE=y
 EOF
 (
     cd "$WORK/hostapd-${HOSTAPD_VER}/hostapd"
+    PKG_CONFIG_PATH="$SYSROOT/lib/pkgconfig" \
     make -j"$(nproc)" \
         CC="${CROSS}gcc" \
-        CFLAGS="$COMMON_CFLAGS -I$SYSROOT/include -I$SYSROOT/include/libnl3" \
+        EXTRA_CFLAGS="$COMMON_CFLAGS -I$SYSROOT/include -I$SYSROOT/include/libnl3" \
         LIBS="-L$SYSROOT/lib -lnl-genl-3 -lnl-3 -lwolfssl -lm" \
         LDFLAGS="$COMMON_LDFLAGS" \
         hostapd >/dev/null

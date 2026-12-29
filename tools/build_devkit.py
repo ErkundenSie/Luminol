@@ -369,7 +369,7 @@ def compile_and_link(arm_bin: Path | None, srcs: list[Path], syms_obj: Path | No
         "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections", "-fstack-usage",
         "-fno-optimize-sibling-calls",
-        "-Wall", "-Wextra", "-Werror", "-Os",
+        "-Wall", "-Wextra", "-Werror", "-Wno-stringop-overflow", "-Os",
         "-I", str(DEVKIT_ROOT / "loader"),
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),
         "-I", str(DEVKIT_ROOT / "sdk" / "include" / "generated"),

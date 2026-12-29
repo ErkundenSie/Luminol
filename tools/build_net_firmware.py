@@ -99,7 +99,7 @@ def _compile_nolibc_arm_elf(
     cmd = [
         gcc,
         "-mcpu=cortex-a7+nofp", "-marm", "-mfloat-abi=soft", "-mno-unaligned-access",
-        "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+        "-ffreestanding", "-fno-builtin", "-fno-tree-loop-distribute-patterns", "-fno-stack-protector",
         "-ffunction-sections", "-fdata-sections",
         "-Os", "-Wall", "-Wextra", "-Werror",
         "-I", str(DEVKIT_ROOT / "sdk" / "include"),

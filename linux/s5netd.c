@@ -242,6 +242,14 @@ static void *k_memcpy(void *dst, const void *src, uint32_t n) {
     return dst;
 }
 
+void *memcpy(void *dst, const void *src, unsigned int n) {
+    return k_memcpy(dst, src, (uint32_t)n);
+}
+
+void *memset(void *dst, int c, unsigned int n) {
+    return k_memset(dst, c, (uint32_t)n);
+}
+
 static void k_strncpy(char *dst, const char *src, uint32_t cap) {
     uint32_t i = 0u;
     if (cap == 0u) return;
